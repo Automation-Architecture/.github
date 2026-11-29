@@ -246,7 +246,7 @@
   ],
   "gate_health": {
     "name": "agency-delivery-gate",
-    "url": "https://agency-delivery-gate.engineer-009.workers.dev/health",
+    "url": "https://agency-delivery-gate.automation-architecture-ai.workers.dev/health",
     "expect_status": "ok",
     "policy_repo": "aaa-pr-bot",
     "policy_path": "gate/policy/gate-policy.json",
