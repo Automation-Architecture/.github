@@ -242,6 +242,22 @@
       "min_runs_24h": 0,
       "owner": "Engineer",
       "why": "Turso database backup"
+    },
+    {
+      "repo": "thu-tides-ig",
+      "workflow": "ingest.yml",
+      "window_hours": 27,
+      "min_runs_24h": 0,
+      "owner": "Engineer",
+      "why": "Instagram dashboard's daily import"
+    },
+    {
+      "repo": "thu-tides-ig",
+      "workflow": "freshness.yml",
+      "window_hours": 27,
+      "min_runs_24h": 0,
+      "owner": "Engineer",
+      "why": "import freshness check (proves the job ran, not that the data is fresh: it always exits 0)"
     }
   ],
   "gate_health": {
