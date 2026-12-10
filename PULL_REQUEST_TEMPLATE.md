@@ -8,7 +8,7 @@ Owner: <!-- the session that opened this PR: run `aaa-owner` (e.g. claude-code:2
 
 ## Reviewer
 
-Add the label `review:codex`. Codex is the only reviewer, with no fallback. If Codex posts an availability notice or is silent for about 20 minutes, the gate blocks with `REVIEWERS_EXHAUSTED`: remove and re-add `review:codex` to try again.
+<!-- No label is needed: the gate asks Gemini 4 Neon first (policy v3.16, live 2026-12-10), then Claude Opus 5.5, then Codex, then Codex on the OpenAI API key, moving on by itself when a reviewer posts a notice or stays silent. To pick another first reviewer, add `review:gemini`, `review:claude`, `review:codex` or `review:codex-api`. If every reviewer is unavailable the gate blocks with `REVIEWERS_EXHAUSTED`: change the label, or comment the reviewer's trigger alone on its own line (`@aaa-gemini-review review`, `@aaa-claude-review review`, `@codex review`, `@aaa-codex-api review`). The rules are in the aaa-SOP, "Review and fixes". -->
 
 ## Validation
 
