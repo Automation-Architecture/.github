@@ -1,12 +1,13 @@
 # Shared workflow guidance
 
 Follow the [organization merge policy](https://github.com/Automation-Architecture/aaa-runbooks/blob/main/reference/merge-gate-target-system.md).
-No human approving review is required. The hosted gate (policy v3.1, live
-2026-11-03) asks Codex only, started by the `review:codex` label, with no fallback
-and at most two rounds, and requires current-head CI, Linear and risk disclosure.
+No human approving review is required. The hosted gate (policy v3.16, live
+2026-12-10; CEO, 10 Dec 2026: "Neon will become the default reviewer now." "Fallback is Claude, and after that,
+Codex.") asks Gemini 4 Neon by default with no label, then Claude Opus 5.5, then Codex, then Codex on the API key,
+at most two rounds, and requires current-head CI, Linear and risk disclosure.
 It blocks P0/P1; repository rules also require resolved conversations and a branch
-up to date with its base. If Codex is unavailable the gate blocks with
-`REVIEWERS_EXHAUSTED` until the label is re-added.
+up to date with its base. When every reviewer is unavailable the gate blocks with
+`REVIEWERS_EXHAUSTED`; the SOP's "Review and fixes" says how to retry.
 Preserve another person's draft or merge hold. Use normal squash merges pinned
 to verified evidence; never admin bypass. Enrolled tasks have the stricter
 Codex/P2/browser contract below.
