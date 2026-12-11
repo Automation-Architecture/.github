@@ -1,0 +1,3 @@
+# Fixture readme
+
+SENTINEL_README_NOT_LISTED

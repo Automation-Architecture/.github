@@ -1,0 +1,6 @@
+version: 1
+publish: true
+site_name: Opt-in fixture
+include:
+  - guides/overview.md
+  - spec/layout.md
