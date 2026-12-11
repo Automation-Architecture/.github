@@ -28,6 +28,11 @@ MANIFEST_NAME = "wiki-manifest.yml"
 MARKER_NAME = "NO-PUBLISH"
 ALLOWED_KEYS = frozenset({"version", "publish", "site_name", "include"})
 MARKDOWN_SUFFIXES = frozenset({".md", ".markdown"})
+# MkDocs treats these docs-root names as the site index. A generated index.md
+# beside any of them makes `mkdocs build --strict` fail.
+ROOT_INDEX_NAMES = frozenset(
+    {"index.md", "index.markdown", "readme.md", "readme.markdown"}
+)
 DEFAULT_SITE_NAME = "Project docs"
 MKDOCS_SPEC = "mkdocs==1.6.1"
 
@@ -125,13 +130,16 @@ def _expand_entry(docs: Path, entry: str) -> list[tuple[str, Path]]:
                 raise AllowlistError(
                     f"{MARKER_NAME} under {entry} blocks the build"
                 )
-            if path.is_symlink() and not path.resolve().is_file():
-                continue
             if not path.is_file():
                 continue
             if path.suffix.lower() not in MARKDOWN_SUFFIXES:
                 continue
-            found.append((_markdown_rel(docs, path), path.resolve()))
+            target = path.resolve()
+            if not _is_inside(resolved, target):
+                raise AllowlistError(
+                    f"refusing {entry}: {path.name} resolves outside that directory"
+                )
+            found.append((_markdown_rel(docs, path), target))
         if not found:
             raise AllowlistError(f"include directory has no Markdown files: {entry}")
         return found
@@ -189,10 +197,20 @@ def validate_allowlist(root: Path) -> Allowlist:
     include = data.get("include")
     if not isinstance(include, list) or len(include) == 0:
         raise AllowlistError("include must be a non-empty list of paths under docs/")
-    if len(include) != len(set(include)):
+    normalized: list[str] = []
+    for entry in include:
+        if not isinstance(entry, str) or entry.strip() == "":
+            raise AllowlistError(
+                f"include entry must be a path string, got {entry!r}"
+            )
+        rel = entry.strip()
+        if rel.startswith("docs/"):
+            rel = rel[len("docs/") :]
+        normalized.append(rel)
+    if len(normalized) != len(set(normalized)):
         raise AllowlistError("include has duplicate entries")
     files: dict[str, Path] = {}
-    for entry in include:
+    for entry in normalized:
         for rel, source in _expand_entry(docs, entry):
             files.setdefault(rel, source)
     if not files:
@@ -201,15 +219,25 @@ def validate_allowlist(root: Path) -> Allowlist:
     return Allowlist(site_name=site_name.strip(), files=ordered)
 
 
+def _root_index_names(plan: Allowlist) -> list[str]:
+    return [rel for rel, _source in plan.files if "/" not in rel and rel.lower() in ROOT_INDEX_NAMES]
+
+
 def _stage(plan: Allowlist, staged_docs: Path) -> None:
     staged_docs.mkdir(parents=True, exist_ok=True)
     for rel, source in plan.files:
         dest = staged_docs.joinpath(*Path(rel).parts)
         dest.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(source, dest)
-    index = staged_docs / "index.md"
-    if index.exists():
+    indexes = _root_index_names(plan)
+    if len(indexes) > 1:
+        raise AllowlistError(
+            "include lists more than one docs-root index "
+            f"({', '.join(indexes)}); keep a single index.md or README.md"
+        )
+    if indexes:
         return
+    index = staged_docs / "index.md"
     lines = [
         f"# {plan.site_name}",
         "",

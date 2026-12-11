@@ -19,7 +19,10 @@ enforces. The usual set:
 | `docs/guides/` | How-to and onboarding |
 
 `docs/README.md` may index the folder for people reading the repo. It is not
-published unless the allowlist names it. Per-app docs, when a repo has them,
+published unless the allowlist names it. When the allowlist names `README.md`,
+`README.markdown`, `index.md`, or `index.markdown` at the docs root (any
+casing), that file is the site index. The build does not add a second index
+page beside it. List only one of those names. Per-app docs, when a repo has them,
 live at `apps/<app>/docs/<theme>/` and follow the same opt-in rule for that
 tree only if a later caller points the build at that root. This pipeline reads
 `<root>/docs/`.
@@ -101,16 +104,17 @@ jobs:
     uses: Automation-Architecture/.github/.github/workflows/docs-site-build.yml@main
     permissions:
       contents: read
-      actions: write
 ```
 
-`actions: write` is only so the called workflow can upload the artifact. The
-called workflow's own `permissions` block is `contents: read` and
-`actions: write`. It does not request `contents: write`.
+The called workflow's `permissions` block is `contents: read`. It does not
+request `contents: write` or `actions: write`. Artifact upload uses the
+Actions runtime token.
 
-The tooling script is checked out from the called workflow's own repository
-(`job.workflow_repository` at `job.workflow_sha`), not from the caller, so a
-caller cannot replace the allowlist check.
+The allowlist script is checked out from `Automation-Architecture/.github` at
+`main`, into a separate directory, and is not taken from the caller. Callers
+pin the workflow at `@main` so the workflow file and the script stay on the
+same branch. A file the caller adds at `scripts/docs-site/` is not the script
+that runs.
 
 ## Private publishing
 

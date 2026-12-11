@@ -151,6 +151,32 @@ class AllowlistTests(unittest.TestCase):
         rels = [rel for rel, _src in plan.files]
         self.assertEqual(rels, ["guides/overview.md"])
 
+    def test_directory_symlink_cannot_publish_another_theme(self):
+        self._repo(manifest="version: 1\npublish: true\ninclude:\n  - guides/\n")
+        _write(self.root / "docs/ops/internal-only.md", "SENTINEL_DO_NOT_PUBLISH_9f3c\n")
+        (self.root / "docs/guides/ref.md").symlink_to(
+            self.root / "docs/ops/internal-only.md"
+        )
+        with self.assertRaises(mod.AllowlistError) as caught:
+            mod.validate_allowlist(self.root)
+        self.assertIn("outside that directory", str(caught.exception))
+
+    def test_non_string_include_is_allowlist_error(self):
+        self._repo(manifest="version: 1\npublish: true\ninclude:\n  - name: nested\n")
+        with self.assertRaises(mod.AllowlistError) as caught:
+            mod.validate_allowlist(self.root)
+        self.assertIn("path string", str(caught.exception))
+
+    def test_normalized_duplicates_rejected(self):
+        text = (
+            "version: 1\npublish: true\ninclude:\n"
+            "  - guides/overview.md\n  - docs/guides/overview.md\n"
+        )
+        self._repo(manifest=text)
+        with self.assertRaises(mod.AllowlistError) as caught:
+            mod.validate_allowlist(self.root)
+        self.assertIn("duplicate", str(caught.exception))
+
     def test_valid_file_list(self):
         plan = mod.validate_allowlist(FIXTURE)
         rels = [rel for rel, _src in plan.files]
@@ -179,6 +205,39 @@ class BuildTests(unittest.TestCase):
             self.assertIn("Allowlisted spec page.", blob)
             self.assertNotIn("SENTINEL_DO_NOT_PUBLISH_9f3c", blob)
             self.assertNotIn("SENTINEL_README_NOT_LISTED", blob)
+
+    def test_readme_allowlist_builds_strict(self):
+        mkdocs = shutil.which("mkdocs")
+        if mkdocs is None:
+            self.fail("mkdocs is not on PATH; install mkdocs==1.6.1")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "repo"
+            _write(root / "docs/README.md", "# Readme index\n\nListed readme page.\n")
+            _write(root / "docs/guides/overview.md", "# Overview\n\nAllowlisted overview page.\n")
+            _write(
+                root / "docs/wiki-manifest.yml",
+                "version: 1\npublish: true\nsite_name: Readme fixture\ninclude:\n"
+                "  - README.md\n  - guides/overview.md\n",
+            )
+            built = mod.build_site(root, Path(tmp) / "site", mkdocs)
+            blob = "\n".join(path.read_text(encoding="utf-8") for path in built.rglob("*.html"))
+            self.assertIn("Listed readme page.", blob)
+            self.assertIn("Allowlisted overview page.", blob)
+
+    def test_index_markdown_allowlist_builds_strict(self):
+        mkdocs = shutil.which("mkdocs")
+        if mkdocs is None:
+            self.fail("mkdocs is not on PATH; install mkdocs==1.6.1")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "repo"
+            _write(root / "docs/index.markdown", "# Markdown index\n\nListed index page.\n")
+            _write(
+                root / "docs/wiki-manifest.yml",
+                "version: 1\npublish: true\ninclude:\n  - index.markdown\n",
+            )
+            built = mod.build_site(root, Path(tmp) / "site", mkdocs)
+            blob = (built / "index.html").read_text(encoding="utf-8")
+            self.assertIn("Listed index page.", blob)
 
     def test_cli_rejects_missing_allowlist(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -224,8 +283,11 @@ class PipelineContractTests(unittest.TestCase):
         self.assertIn("actions/upload-artifact@v4", text)
         self.assertIn("if-no-files-found: error", text)
         self.assertIn("mkdocs==1.6.1", text)
-        self.assertIn("job.workflow_repository", text)
-        self.assertIn("job.workflow_sha", text)
+        self.assertIn("repository: Automation-Architecture/.github", text)
+        self.assertIn("ref: main", text)
+        self.assertNotIn("job.workflow_repository", text)
+        self.assertNotIn("job.workflow_sha", text)
+        self.assertNotIn("actions: write", text)
 
     def test_template_checklist_is_a_prompt(self):
         text = TEMPLATE.read_text(encoding="utf-8")
