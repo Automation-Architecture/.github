@@ -1,7 +1,8 @@
 name: Monitor Health tests
 
 # Offline suite for scripts/monitor_health.py: fake GitHub reads, fake clock,
-# no token, no network.
+# no token, no network. Covers GAAA-7660: first-seen persistence, the 48-hour
+# High priority escalation, the 7-day owner-card flag, and existing-card dedup.
 on:
   pull_request:
     paths:

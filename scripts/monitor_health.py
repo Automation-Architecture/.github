@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Monitor Health reconciler (GAAA-3937).
+"""Monitor Health reconciler (GAAA-3937, owners and age GAAA-7660).
 
 Watches the org's scheduled monitors and alerts when one is failed, missing or
 under-running, when the delivery gate is unhealthy or serves a stale policy,
@@ -42,7 +42,15 @@ ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_CONFIG = ROOT / "monitor-health" / "watchlist.json"
 LABEL = "monitor-health"
 HEARTBEAT_LABEL = "monitor-health-heartbeat"
+OWNER_LABEL = "monitor-health-owner"
+OWNER_CARD_MARKER = "monitor-health-owner-key:"
+# Linear priority: 1 urgent, 2 high, 3 medium, 4 low.
+PRIORITY_HIGH = 2
+PRIORITY_MEDIUM = 3
+ESCALATE_AFTER_HOURS = 48
+OWNER_CARD_AFTER_HOURS = 7 * 24
 STATE_RE = re.compile(r"<!-- monitor-health-state ([0-9a-f]+) -->")
+STATE_FIELDS = ("key", "kind", "subject", "message", "owner", "url", "first_seen", "owner_card", "disposition")
 BLOCKER_RE = re.compile(r"^- `([A-Z0-9_]+)`", re.M)
 DEAD_SLACK_CHANNEL = "C0000000000"  # forced-failure test: a channel that does not exist
 SLACK_TEXT_LIMIT = 2900
@@ -213,21 +221,58 @@ class LinearTracker:
                          {"i": {"name": label, "teamId": self.team_id, "color": "#b60205"}})
         return self._ok(made, "issueLabelCreate")["issueLabel"]["id"]
 
-    def create(self, title, body, label):
+    def create(self, title, body, label, priority=None):
         fields = {"teamId": self.team_id, "title": title, "description": body, "labelIds": [self._label_id(label)]}
         if self.project_id:
             fields["projectId"] = self.project_id
         if self.assignee_id:
             fields["assigneeId"] = self.assignee_id
+        if priority is not None:
+            fields["priority"] = priority
         data = self.call("mutation($i:IssueCreateInput!){issueCreate(input:$i){success issue{" + ISSUE_FIELDS + "}}}", {"i": fields})
         return self._issue(self._ok(data, "issueCreate")["issue"])
 
-    def update(self, issue, title=None, body=None):
+    def create_owned(self, title, body, assignee_id=None):
+        """A named-owner card for one aged finding. Not the rolling issue:
+        a different label, and never the generic Engineer assignee."""
+        fields = {"teamId": self.team_id, "title": title, "description": body,
+                  "labelIds": [self._label_id(OWNER_LABEL)]}
+        if self.project_id:
+            fields["projectId"] = self.project_id
+        if assignee_id:
+            fields["assigneeId"] = assignee_id
+        data = self.call("mutation($i:IssueCreateInput!){issueCreate(input:$i){success issue{" + ISSUE_FIELDS + "}}}", {"i": fields})
+        return self._issue(self._ok(data, "issueCreate")["issue"])
+
+    def find_owner_cards(self):
+        """Open and closed cards that carry an owner-card marker. Used to
+        link a finding instead of opening a second card for the same key."""
+        try:
+            data = self.call(
+                "query($team:ID!,$q:String!){issues(first:50,filter:{team:{id:{eq:$team}},"
+                "description:{contains:$q}}){nodes{id identifier url description state{type}}}}",
+                {"team": self.team_id, "q": OWNER_CARD_MARKER})
+            nodes = data["issues"]["nodes"]
+        except (AlertError, KeyError, TypeError) as exc:
+            raise ReadError(f"Linear owner-card lookup: {exc}") from exc
+        cards = []
+        for node in nodes:
+            state = node.get("state") or {}
+            cards.append({"id": node.get("id"), "identifier": node.get("identifier"),
+                          "url": node.get("url", ""), "body": node.get("description") or "",
+                          "state": state.get("type") or ""})
+        return cards
+
+    def update(self, issue, title=None, body=None, priority=None):
         fields = {k: v for k, v in (("title", title), ("description", body)) if v is not None}
+        if priority is not None:
+            fields["priority"] = priority
         self._ok(self.call("mutation($id:String!,$i:IssueUpdateInput!){issueUpdate(id:$id,input:$i){success}}",
                            {"id": issue["id"], "i": fields}), "issueUpdate")
         if body is not None:
             issue["body"] = body
+        if priority is not None:
+            issue["priority"] = priority
 
     def comment(self, issue, body):
         self._ok(self.call("mutation($i:CommentCreateInput!){commentCreate(input:$i){success}}",
@@ -256,7 +301,10 @@ class MissingTracker:
     def create(self, *a, **k):
         raise AlertError(self.why)
 
-    update = comment = close = create
+    def find_owner_cards(self):
+        raise ReadError(self.why)
+
+    update = comment = close = create_owned = create
 
 
 # --------------------------------------------------------------------------
@@ -275,9 +323,35 @@ def hours(delta):
     return delta.total_seconds() / 3600
 
 
-def finding(kind, subject, message, owner="Engineer", url=None, key=None):
-    return {"key": key or f"{kind}:{subject}", "kind": kind, "subject": subject,
-            "message": message, "owner": owner, "url": url}
+def finding(kind, subject, message, owner="Engineer", url=None, key=None,
+            owner_id=None, disposition=None, owner_card=None):
+    row = {"key": key or f"{kind}:{subject}", "kind": kind, "subject": subject,
+           "message": message, "owner": owner, "url": url}
+    if owner_id:
+        row["owner_id"] = owner_id
+    if disposition in ("accepted", "closed"):
+        row["disposition"] = disposition
+    if owner_card:
+        row["owner_card"] = owner_card if isinstance(owner_card, dict) else {"identifier": str(owner_card)}
+    return row
+
+
+def owned(cfg, kind, subject, message, url=None, key=None):
+    """A finding whose owner, and any accepted/closed mark or owner card,
+    come from the watch-list entry that produced it."""
+    return finding(kind, subject, message, owner=cfg.get("owner", "Engineer"), url=url, key=key,
+                   owner_id=cfg.get("owner_id"), disposition=cfg.get("disposition"),
+                   owner_card=cfg.get("owner_card"))
+
+
+def apply_owner_ids(findings, config):
+    """`owners` in the watch list maps a named owner to a Linear user id so
+    an aged finding's card is assigned to that person, not to Engineer."""
+    index = config.get("owners") or {}
+    for row in findings:
+        if not row.get("owner_id") and row.get("owner") in index:
+            row["owner_id"] = index[row["owner"]]
+    return findings
 
 
 # --------------------------------------------------------------------------
@@ -324,12 +398,11 @@ def merge_observations(a, b):
 
 def evaluate_workflow(entry, obs, now):
     subject = f"{entry['repo']}/{entry['workflow']}"
-    owner = entry.get("owner", "Engineer")
     if obs.get("missing"):
-        return [finding("workflow_missing", subject, "workflow file not found (renamed or deleted?)", owner)]
+        return [owned(entry, "workflow_missing", subject, "workflow file not found (renamed or deleted?)")]
     if obs["state"] != "active":
-        return [finding("workflow_not_active", subject,
-                        f"workflow state is `{obs['state']}`, expected `active`: its schedule is not running", owner)]
+        return [owned(entry, "workflow_not_active", subject,
+                      f"workflow state is `{obs['state']}`, expected `active`: its schedule is not running")]
     # Bootstrap: the workflow's created_at/updated_at moves when it is added,
     # enabled/disabled or its file changes. Inside one window of that, a
     # missing or old run says nothing yet; inside 24h the count is partial.
@@ -337,24 +410,24 @@ def evaluate_workflow(entry, obs, now):
     in_window = fresh is not None and fresh < entry["window_hours"]
     runs = sorted(obs["runs"], key=lambda r: r["created_at"], reverse=True)
     if not runs:
-        return [] if in_window else [finding("no_scheduled_run", subject, "no scheduled run exists", owner)]
+        return [] if in_window else [owned(entry, "no_scheduled_run", subject, "no scheduled run exists")]
     out = []
     newest = runs[0]
     age = hours(now - parse_ts(newest["created_at"]))
     if age > entry["window_hours"] and not in_window:
-        out.append(finding("scheduled_run_late", subject,
-                           f"newest scheduled run is {age:.1f}h old (window {entry['window_hours']}h): runs are missing",
-                           owner, newest.get("html_url")))
+        out.append(owned(entry, "scheduled_run_late", subject,
+                         f"newest scheduled run is {age:.1f}h old (window {entry['window_hours']}h): runs are missing",
+                         newest.get("html_url")))
     completed = [r for r in runs if r.get("status") == "completed"]
     if completed and completed[0].get("conclusion") != "success":
         last = completed[0]
-        out.append(finding("last_run_failed", subject,
-                           f"newest completed scheduled run ({hours(now - parse_ts(last['created_at'])):.1f}h ago) "
-                           f"concluded `{last.get('conclusion')}`", owner, last.get("html_url")))
+        out.append(owned(entry, "last_run_failed", subject,
+                         f"newest completed scheduled run ({hours(now - parse_ts(last['created_at'])):.1f}h ago) "
+                         f"concluded `{last.get('conclusion')}`", last.get("html_url")))
     floor = entry.get("min_runs_24h", 0)
     if floor > 0 and obs["count_24h"] is not None and obs["count_24h"] < floor and not (fresh is not None and fresh < 24):
-        out.append(finding("under_running", subject,
-                           f"{obs['count_24h']} scheduled runs in the last 24h (floor {floor})", owner))
+        out.append(owned(entry, "under_running", subject,
+                         f"{obs['count_24h']} scheduled runs in the last 24h (floor {floor})"))
     return out
 
 
@@ -397,25 +470,25 @@ def observe_gate(read, get, org, cfg):
 
 def evaluate_gate(cfg, obs, now):
     subject = cfg["name"]
-    owner = cfg.get("owner", "Engineer")
     if "fetch_error" in obs:
-        return [finding("gate_unhealthy", subject, f"/health unreachable ({obs['fetch_error']})", owner)]
+        return [owned(cfg, "gate_unhealthy", subject, f"/health unreachable ({obs['fetch_error']})")]
     if obs["status"] != 200:
-        return [finding("gate_unhealthy", subject, f"/health answered HTTP {obs['status']}", owner)]
+        return [owned(cfg, "gate_unhealthy", subject, f"/health answered HTTP {obs['status']}")]
     try:
         health = json.loads(obs["body"])
     except ValueError:
-        return [finding("gate_unhealthy", subject, "/health body is not JSON", owner)]
+        return [owned(cfg, "gate_unhealthy", subject, "/health body is not JSON")]
     if not isinstance(health, dict) or health.get("status") != cfg["expect_status"]:
         status = health.get("status") if isinstance(health, dict) else None
-        return [finding("gate_unhealthy", subject, f"/health status is {status!r}, expected {cfg['expect_status']!r}", owner)]
+        return [owned(cfg, "gate_unhealthy", subject,
+                      f"/health status is {status!r}, expected {cfg['expect_status']!r}")]
     served, expected = health.get("policyRevision"), obs["expected_revision"]
     if served != expected:
         since = hours(now - parse_ts(obs["policy_changed_at"]))
         if since >= cfg["deploy_grace_hours"]:
-            return [finding("gate_policy_drift", subject,
-                            f"gate serves policy {served!r} but {cfg['policy_repo']}@{cfg['policy_ref']} has {expected!r} "
-                            f"(changed {since:.1f}h ago, grace {cfg['deploy_grace_hours']}h): deploy or roll back", owner)]
+            return [owned(cfg, "gate_policy_drift", subject,
+                          f"gate serves policy {served!r} but {cfg['policy_repo']}@{cfg['policy_ref']} has {expected!r} "
+                          f"(changed {since:.1f}h ago, grace {cfg['deploy_grace_hours']}h): deploy or roll back")]
     return []
 
 
@@ -477,7 +550,6 @@ def evaluate_pr(cfg, pr, obs, now):
     PR's creation. The gate PATCHes its check run in place, so the gate run's
     own timestamps say when it last evaluated, not since when it blocks."""
     subject = f"{pr['repo']}#{pr['number']}"
-    owner = cfg.get("owner", "Engineer")
     starts = [parse_ts(r["started_at"]) for r in obs["check_runs"] if r.get("started_at")]
     anchor = min(starts) if starts else parse_ts(obs["created_at"])
     age = hours(now - anchor)
@@ -487,9 +559,8 @@ def evaluate_pr(cfg, pr, obs, now):
             if r.get("name") == cfg["check_name"] and (r.get("app") or {}).get("slug") == cfg["app_slug"]]
     if not gate:
         if cfg.get("alert_missing_gate_check", True):
-            return [finding("gate_check_missing", subject,
-                            f"no `{cfg['check_name']}` check on head {obs['sha'][:7]} after {age:.1f}h: the gate did not evaluate",
-                            owner)]
+            return [owned(cfg, "gate_check_missing", subject,
+                          f"no `{cfg['check_name']}` check on head {obs['sha'][:7]} after {age:.1f}h: the gate did not evaluate")]
         return []
     newest = max(gate, key=lambda r: r["id"])
     if newest.get("status") == "completed" and newest.get("conclusion") == "success":
@@ -498,9 +569,9 @@ def evaluate_pr(cfg, pr, obs, now):
     codex = sorted({c for c in codes if c.startswith(cfg["code_prefix"])})
     if not codex:
         return []
-    return [finding("codex_blocker_aged", subject,
-                    f"{', '.join(codex)} on head {obs['sha'][:7]} for {age:.1f}h (limit {cfg['max_age_hours']}h)",
-                    owner, newest.get("html_url"), key=f"codex_blocker_aged:{subject}:{obs['sha'][:12]}")]
+    return [owned(cfg, "codex_blocker_aged", subject,
+                  f"{', '.join(codex)} on head {obs['sha'][:7]} for {age:.1f}h (limit {cfg['max_age_hours']}h)",
+                  newest.get("html_url"), key=f"codex_blocker_aged:{subject}:{obs['sha'][:12]}")]
 
 
 def check_codex_blockers(read, org, cfg, now):
@@ -558,7 +629,9 @@ def reconcile(config, read, get, now, sleep=time.sleep, codex_max_age=None):
         # the alert once instead of churning one key per unreadable object.
         shown = "; ".join(errors[:5]) + (f"; and {len(errors) - 5} more (see the run log)" if len(errors) > 5 else "")
         findings.append(finding("read_error", "reconciler",
-                                f"{len(errors)} read(s) failed, so this report is incomplete: {shown}"))
+                                f"{len(errors)} read(s) failed, so this report is incomplete: {shown}",
+                                owner=config.get("owner", "Engineer")))
+    apply_owner_ids(findings, config)
     return findings, errors
 
 
@@ -566,17 +639,164 @@ def fingerprint(keys):
     return hashlib.sha256("\n".join(sorted(keys)).encode()).hexdigest()[:12]
 
 
+def format_age(age_hours):
+    """Short age for a finding clock. Under an hour is minutes; under two
+    days is hours; after that, days and hours."""
+    minutes = int(round((age_hours or 0) * 60))
+    if minutes < 60:
+        return f"{minutes}m"
+    if age_hours < 48:
+        return f"{age_hours:.1f}h"
+    days = int(age_hours // 24)
+    hours_left = int(round(age_hours - days * 24))
+    if hours_left == 24:
+        days += 1
+        hours_left = 0
+    return f"{days}d {hours_left}h"
+
+
+def owner_marker(key):
+    return f"{OWNER_CARD_MARKER}{key}"
+
+
+def _settled(finding_row):
+    return finding_row.get("disposition") in ("accepted", "closed")
+
+
+def flag_aged(row):
+    """A finding older than 7 days must point at a named owner card or be
+    marked accepted or closed. The flag is display-only; the state marker
+    keeps the card link and the disposition, not the flag."""
+    if _settled(row) or row.get("owner_card"):
+        row.pop("needs_owner_card", None)
+    elif (row.get("age_hours") or 0) > OWNER_CARD_AFTER_HOURS:
+        row["needs_owner_card"] = True
+    else:
+        row.pop("needs_owner_card", None)
+    return row
+
+
+def stamp_first_seen(findings, issue, now):
+    """Carry each finding's first-seen time across runs. A key already in
+    the hidden state marker keeps that timestamp; a new key starts now.
+    Age is how long this finding has been open, not how old the workflow run is."""
+    state = issue_state(issue) or {}
+    prev = {row.get("key"): row for row in state.get("findings", []) if row.get("key")}
+    for row in findings:
+        old = prev.get(row["key"]) or {}
+        seen = None
+        if old.get("first_seen"):
+            try:
+                seen = parse_ts(old["first_seen"])
+            except (ValueError, TypeError):
+                seen = None
+        if seen is None:
+            row["first_seen"] = iso(now)
+            seen = now
+        else:
+            row["first_seen"] = iso(seen)
+        row["age_hours"] = max(0.0, hours(now - seen))
+        if old.get("owner_card") and not row.get("owner_card"):
+            row["owner_card"] = old["owner_card"]
+        if old.get("disposition") in ("accepted", "closed") and not row.get("disposition"):
+            row["disposition"] = old["disposition"]
+        flag_aged(row)
+    return findings
+
+
+def link_existing_cards(findings, cards):
+    """Point a finding at an existing owner card with the same key. Do not
+    open another. A completed or canceled match counts as closed."""
+    for row in findings:
+        if _settled(row) or row.get("owner_card"):
+            flag_aged(row)
+            continue
+        marker = owner_marker(row["key"])
+        matches = [c for c in cards if marker in (c.get("body") or "") or marker in (c.get("title") or "")]
+        if not matches:
+            flag_aged(row)
+            continue
+        open_cards = [c for c in matches if (c.get("state") or "") not in ("completed", "canceled", "closed", "duplicate")]
+        chosen = open_cards[0] if open_cards else matches[0]
+        row["owner_card"] = {k: chosen.get(k) for k in ("identifier", "url", "id") if chosen.get(k)}
+        if not open_cards:
+            row["disposition"] = "closed"
+        flag_aged(row)
+    return findings
+
+
+def priority_for(findings):
+    """High when any finding that is still open (not accepted or closed)
+    has been open longer than 48 hours. Otherwise Medium, which is what the
+    rolling card uses when every finding is younger than that."""
+    hot = any(not _settled(row) and (row.get("age_hours") or 0) > ESCALATE_AFTER_HOURS for row in findings)
+    return PRIORITY_HIGH if hot else PRIORITY_MEDIUM
+
+
+def ensure_owner_cards(findings, tracker, dry_run):
+    """Open one named-owner card per finding that is past 7 days and has
+    neither a card nor an accepted/closed mark. Dry runs leave the flag."""
+    if dry_run:
+        return
+    for row in findings:
+        if not row.get("needs_owner_card"):
+            continue
+        title = f"Monitor Health owner: {row['owner']} — {row['subject']}"
+        body = (
+            f"Named owner: {row['owner']}\n\n"
+            f"Finding `{row['key']}` first seen {row.get('first_seen')} "
+            f"(age {format_age(row.get('age_hours') or 0)}).\n\n"
+            f"{row.get('message', '')}\n\n"
+            "Opened because this finding is older than 7 days and did not already "
+            "point at an owner card or an accepted or closed disposition. "
+            "Close this card when the finding is done, or set `disposition` to "
+            "`accepted` or `closed` on its watch-list entry.\n\n"
+            f"<!-- {owner_marker(row['key'])} -->\n"
+        )
+        made = tracker.create_owned(title, body, row.get("owner_id"))
+        row["owner_card"] = {k: made.get(k) for k in ("identifier", "url", "id") if made.get(k)}
+        row.pop("needs_owner_card", None)
+
+
+def _owner_card_text(card):
+    if not card:
+        return ""
+    ident = card.get("identifier") or card.get("id") or "card"
+    url = card.get("url")
+    if url:
+        return f" ([{ident}]({url}))"
+    return f" (owner card {ident})"
+
+
 def render_findings(findings):
     lines = []
     for f in sorted(findings, key=lambda f: (f["kind"], f["subject"])):
         link = f" ([run]({f['url']}))" if f.get("url") else ""
-        lines.append(f"- **{f['subject']}**: {f['message']}{link} (owner: {f['owner']})")
+        age = ""
+        if f.get("first_seen"):
+            age = f", age {format_age(f.get('age_hours') or 0)} since {f['first_seen']}"
+        disp = f", {f['disposition']}" if _settled(f) else ""
+        flag = ""
+        if f.get("needs_owner_card"):
+            flag = " **>7d: needs a named owner card, or mark accepted or closed**"
+        lines.append(
+            f"- **{f['subject']}**: {f['message']}{link} "
+            f"(owner: {f['owner']}{age}{disp}){_owner_card_text(f.get('owner_card'))}{flag}")
     return "\n".join(lines)
 
 
 def render_issue(findings, now, run_url, slack_configured, slack_pending=False):
     keys = sorted(f["key"] for f in findings)
-    kept = [{k: f.get(k) for k in ("key", "kind", "subject", "message", "owner", "url")} for f in findings]
+    kept = []
+    for f in findings:
+        row = {k: f.get(k) for k in STATE_FIELDS}
+        if not row.get("owner_card"):
+            row.pop("owner_card", None)
+        if not row.get("disposition"):
+            row.pop("disposition", None)
+        if not row.get("first_seen"):
+            row.pop("first_seen", None)
+        kept.append(row)
     state = json.dumps({"keys": keys, "fingerprint": fingerprint(keys), "findings": kept,
                         "slack_pending": slack_pending}, separators=(",", ":"))
     # Hex, so Linear's Markdown escaping can't touch it and no message can end
@@ -585,7 +805,15 @@ def render_issue(findings, now, run_url, slack_configured, slack_pending=False):
     note = "" if slack_configured else (
         "\n> Slack is not configured for this reconciler (`SLACK_ALERTS_BOT_TOKEN` repo secret in "
         "Automation-Architecture/.github is unset), so this issue is the only alert channel.\n")
+    priority = priority_for(findings)
+    if findings and priority == PRIORITY_HIGH:
+        priority_line = "Priority: High, because a finding has been open longer than 48 hours.\n\n"
+    elif findings:
+        priority_line = "Priority: Medium. A finding open longer than 48 hours raises this issue to High.\n\n"
+    else:
+        priority_line = ""
     body = (f"Monitor Health found {len(findings)} problem(s) at {iso(now)}.\n{note}\n"
+            f"{priority_line}"
             f"{render_findings(findings)}\n\n"
             f"Reconciler run: {run_url}\n"
             "What each check means and how to act: docs/monitor-health.md in Automation-Architecture/.github. "
@@ -647,6 +875,13 @@ def truncate(text, limit=SLACK_TEXT_LIMIT):
     return cut + "\n...truncated, see the issue"
 
 
+def _slack_finding(row):
+    clock = ""
+    if row.get("first_seen"):
+        clock = f", age {format_age(row.get('age_hours') or 0)}"
+    return f"- {row['subject']}: {row['message']} (owner: {row['owner']}{clock})"
+
+
 def slack_text(p, findings, issue_url, run_url):
     by_key = {f["key"]: f for f in findings}
     if p["action"] == "close":
@@ -656,9 +891,9 @@ def slack_text(p, findings, issue_url, run_url):
     lines = [f"{head} ({len(findings)} open). Issue: {issue_url} Run: {run_url}"]
     if p["new"]:
         lines.append("New:")
-        lines += [f"- {by_key[k]['subject']}: {by_key[k]['message']}" for k in p["new"]]
+        lines += [_slack_finding(by_key[k]) for k in p["new"]]
     elif p["action"] == "refresh":
-        lines += [f"- {f['subject']}: {f['message']}" for f in findings]
+        lines += [_slack_finding(f) for f in findings]
     if p["resolved"]:
         lines.append("Resolved: " + ", ".join(k.split(":", 1)[1] if ":" in k else k for k in p["resolved"]))
     return truncate("\n".join(lines))
@@ -698,6 +933,23 @@ def deliver(findings, *, tracker, post, slack_channel, run_url, now, dry_run, lo
 
     if incomplete:
         findings = carry_forward(findings, issue)
+    stamp_first_seen(findings, issue, now)
+    owner_card_error = None
+    lookup_error = None
+    try:
+        cards = tracker.find_owner_cards()
+    except (ReadError, AlertError) as exc:
+        # A failed lookup must not open a second card for a key that already has one.
+        lookup_error = exc
+        log(f"owner-card lookup failed ({exc}); aged findings stay flagged and no owner card is opened")
+        cards = None
+    if cards is not None:
+        link_existing_cards(findings, cards)
+        try:
+            ensure_owner_cards(findings, tracker, dry_run)
+        except (AlertError, ReadError) as exc:
+            owner_card_error = exc
+            log(f"owner-card create failed ({exc})")
     p = plan(findings, issue)
     prior = issue_state(issue) or {}
     resend = bool(slack_channel) and p["action"] == "refresh" and prior.get("slack_pending")
@@ -705,8 +957,15 @@ def deliver(findings, *, tracker, post, slack_channel, run_url, now, dry_run, lo
     log(f"alert plan: {p['action']} (new {len(p['new'])}, resolved {len(p['resolved'])})"
         + (" + re-send pending Slack" if resend else ""))
     if p["action"] == "none" or dry_run:
+        if findings and dry_run:
+            title, body = render_issue(findings, now, run_url, bool(slack_channel))
+            log(title)
+            log(body)
+        if lookup_error is not None and not dry_run:
+            raise AlertError(f"owner card lookup failed: {lookup_error}") from lookup_error
         return p
 
+    priority = priority_for(findings)
     title, body = render_issue(findings, now, run_url, bool(slack_channel), slack_pending=needs_post)
     if p["action"] == "close":
         # Post first: if Slack fails the issue stays open (marked pending),
@@ -720,14 +979,16 @@ def deliver(findings, *, tracker, post, slack_channel, run_url, now, dry_run, lo
             raise
         tracker.comment(issue, f"All clear at {iso(now)}: every watched monitor is healthy. Run: {run_url}")
         tracker.close(issue)
+        if lookup_error is not None:
+            raise AlertError(f"owner card lookup failed: {lookup_error}") from lookup_error
         return p
 
     issue_error = None
     try:
         if p["action"] == "create":
-            issue = tracker.create(title, body, LABEL)
+            issue = tracker.create(title, body, LABEL, priority=priority)
         else:
-            tracker.update(issue, title=title, body=body)
+            tracker.update(issue, title=title, body=body, priority=priority)
             if p["action"] == "update":
                 tracker.comment(issue, f"Problems changed at {iso(now)}.\n\nNew: {', '.join(p['new']) or 'none'}\n\n"
                                        f"Resolved: {', '.join(p['resolved']) or 'none'}\n\nRun: {run_url}")
@@ -746,7 +1007,11 @@ def deliver(findings, *, tracker, post, slack_channel, run_url, now, dry_run, lo
     if needs_post:
         post_with_retry(post, slack_channel, slack_text(p, findings, issue.get("url", ""), run_url), sleep=sleep)
         _, body = render_issue(findings, now, run_url, True, slack_pending=False)
-        tracker.update(issue, body=body)
+        tracker.update(issue, body=body, priority=priority)
+    if lookup_error is not None:
+        raise AlertError(f"owner card lookup failed: {lookup_error}") from lookup_error
+    if owner_card_error is not None:
+        raise AlertError(f"owner card create failed: {owner_card_error}") from owner_card_error
     return p
 
 
@@ -815,6 +1080,9 @@ def main(argv=None, *, read=None, tracker=None, get=http_get, post=None,
 
     findings, errors = reconcile(config, read, get, now, sleep=sleep,
                                  codex_max_age=float(codex_age) if codex_age else None)
+    # Provisional clock so the log line names the owner and an age before
+    # deliver() replaces first_seen with the value stored on the open issue.
+    stamp_first_seen(findings, None, now)
     out(f"Monitor Health at {iso(now)}: {len(findings)} finding(s), {len(errors)} read error(s)")
     out(render_findings(findings) or "all watched monitors healthy")
     summary = env.get("GITHUB_STEP_SUMMARY")

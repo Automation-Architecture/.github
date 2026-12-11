@@ -16,8 +16,10 @@ name: Monitor Health
 # cross-watches this workflow (newest scheduled run < 6h and successful).
 #
 # Read-only on the org: AAA_ORG_TOKEN is used for GET calls only. The only
-# writes are the Linear issue (LINEAR_API_KEY) and Slack posts
-# (SLACK_ALERTS_BOT_TOKEN, chat:write + channels:join).
+# writes are the rolling Linear issue (LINEAR_API_KEY; priority High when a
+# finding is older than 48h), a named-owner card for a finding older than 7
+# days that does not already have one (label monitor-health-owner), and Slack
+# posts (SLACK_ALERTS_BOT_TOKEN, chat:write + channels:join).
 #
 # Docs: docs/monitor-health.md. Forced-failure test: docs/monitor-health-forced-failure-test.md.
 # Tests: tests/monitor-health/ (monitor-health-tests.yml).
