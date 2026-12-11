@@ -82,10 +82,12 @@ repository secrets.
 
 Triggers:
 
-- `workflow_call` from a repository that has opted in. The job checks out that
-  repository, validates the allowlist, and builds. Missing allowlist or a
-  `NO-PUBLISH` marker fails the job.
-- `workflow_dispatch` and `pull_request` (this repository only, on the layout
+- `workflow_call` from another repository. In a called workflow
+  `github.event_name` is the caller's event, so the build job runs when
+  `github.repository` is not `Automation-Architecture/.github`. It checks out
+  that repository, validates the allowlist, and builds. A missing allowlist or
+  a `NO-PUBLISH` marker fails the job.
+- `workflow_dispatch` and `pull_request` in this repository (on the layout
   doc, the workflow, `scripts/docs-site/**`, and `tests/docs-site/**`) run the
   unit tests and build the fixture under `tests/docs-site/fixtures/opted-in/`.
   They do not build this repository's `docs/`.

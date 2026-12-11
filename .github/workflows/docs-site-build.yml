@@ -36,9 +36,12 @@ on:
 permissions:
   contents: read
 
+# Inside workflow_call, github.event_name is the caller's event, never
+# workflow_call. This repository runs the tests job. Any other repository
+# runs the build job, which is the workflow_call path.
 jobs:
   tests:
-    if: github.event_name != 'workflow_call'
+    if: github.repository == 'Automation-Architecture/.github'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -57,7 +60,7 @@ jobs:
           retention-days: 7
 
   build:
-    if: github.event_name == 'workflow_call'
+    if: github.repository != 'Automation-Architecture/.github'
     runs-on: ubuntu-latest
     steps:
       - name: Checkout caller repository

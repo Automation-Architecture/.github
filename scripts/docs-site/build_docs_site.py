@@ -223,6 +223,14 @@ def _root_index_names(plan: Allowlist) -> list[str]:
     return [rel for rel, _source in plan.files if "/" not in rel and rel.lower() in ROOT_INDEX_NAMES]
 
 
+def _markdown_label(text: str) -> str:
+    return text.replace("\\", "\\\\").replace("[", "\\[").replace("]", "\\]")
+
+
+def _markdown_dest(rel: str) -> str:
+    return "<" + rel.replace(">", "%3E") + ">"
+
+
 def _stage(plan: Allowlist, staged_docs: Path) -> None:
     staged_docs.mkdir(parents=True, exist_ok=True)
     for rel, source in plan.files:
@@ -238,15 +246,16 @@ def _stage(plan: Allowlist, staged_docs: Path) -> None:
     if indexes:
         return
     index = staged_docs / "index.md"
+    heading = _markdown_label(plan.site_name).replace("#", "\\#")
     lines = [
-        f"# {plan.site_name}",
+        f"# {heading}",
         "",
         "Pages listed in `docs/wiki-manifest.yml`:",
         "",
     ]
     for rel, _source in plan.files:
         title = Path(rel).stem.replace("-", " ").replace("_", " ")
-        lines.append(f"- [{title}]({rel})")
+        lines.append(f"- [{_markdown_label(title)}]({_markdown_dest(rel)})")
     lines.append("")
     index.write_text("\n".join(lines), encoding="utf-8")
 

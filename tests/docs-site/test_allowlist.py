@@ -288,6 +288,37 @@ class PipelineContractTests(unittest.TestCase):
         self.assertNotIn("job.workflow_repository", text)
         self.assertNotIn("job.workflow_sha", text)
         self.assertNotIn("actions: write", text)
+        import yaml
+        jobs = yaml.safe_load(text)["jobs"]
+        tests_if = jobs["tests"]["if"]
+        build_if = jobs["build"]["if"]
+        self.assertEqual(tests_if, "github.repository == 'Automation-Architecture/.github'")
+        self.assertEqual(build_if, "github.repository != 'Automation-Architecture/.github'")
+        self.assertNotIn("workflow_call", tests_if)
+        self.assertNotIn("workflow_call", build_if)
+
+    def test_generated_index_escapes_markdown_specials(self):
+        mkdocs = shutil.which("mkdocs")
+        if mkdocs is None:
+            self.fail("mkdocs is not on PATH; install mkdocs==1.6.1")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "repo"
+            name = "my file (draft) [v1].md"
+            _write(root / "docs/guides" / name, "# Odd name\n\nOdd page body.\n")
+            _write(
+                root / "docs/wiki-manifest.yml",
+                "version: 1\npublish: true\nsite_name: 'Name # [brackets]'\ninclude:\n  - guides/\n",
+            )
+            plan = mod.validate_allowlist(root)
+            staged = Path(tmp) / "staged"
+            mod._stage(plan, staged)
+            index = (staged / "index.md").read_text(encoding="utf-8")
+            self.assertIn(r"\#", index)
+            self.assertIn(r"\[brackets\]", index)
+            self.assertIn("[my file (draft) \\[v1\\]](<guides/my file (draft) [v1].md>)", index)
+            built = mod.build_site(root, Path(tmp) / "site", mkdocs)
+            blob = "\n".join(path.read_text(encoding="utf-8") for path in built.rglob("*.html"))
+            self.assertIn("Odd page body.", blob)
 
     def test_template_checklist_is_a_prompt(self):
         text = TEMPLATE.read_text(encoding="utf-8")
