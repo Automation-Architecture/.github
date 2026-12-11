@@ -11,20 +11,24 @@
   ],
   "org": "Automation-Architecture",
   "linear": {
-    "_comment": "The rolling alert issue: team Devops Grok Agents, project aaa-devops, assignee Engineer (Brad's rule: every Linear issue goes to Engineer).",
+    "_comment": "The rolling alert issue stays assigned to Engineer (Brad's rule: every Linear issue goes to Engineer). Each finding's owner is the named person or team role on the entry, not this assignee. owners maps a person to a Linear user id so a card opened after 7 days is assigned to them.",
     "team_id": "a4e63241-ed49-4424-9c46-12991ca63545",
     "project_id": "ddc086f5-7825-442d-8a04-9bdf82adbef6",
     "assignee_id": "1130ee5f-c1e7-415b-a165-8f3bc3fff7e6"
   },
   "slack_channel": "C09DNFPLSJ1",
   "_slack_channel": "#dev-ops. The AAA Alerts bot (slack/aaa-alerts) must be a member; it joins public channels with channels:join.",
+  "owner": "Brad Wilcox",
+  "owners": {
+    "Brad Wilcox": "4cb4ffe5-3ad6-49c0-a01f-fabdf83d1ab6"
+  },
   "workflows": [
     {
       "repo": ".github",
       "workflow": "codex-review-sweep.yml",
       "window_hours": 3,
       "min_runs_24h": 24,
-      "owner": "Engineer",
+      "owner": "Brad Wilcox",
       "why": "requests Codex reviews org-wide (every 30 min)"
     },
     {
@@ -32,7 +36,7 @@
       "workflow": "rollout-monitor.yml",
       "window_hours": 4,
       "min_runs_24h": 16,
-      "owner": "Engineer",
+      "owner": "Brad Wilcox",
       "why": "hourly rollout PR report"
     },
     {
@@ -40,7 +44,7 @@
       "workflow": "auto-merge-setting-guard.yml",
       "window_hours": 27,
       "min_runs_24h": 0,
-      "owner": "Engineer",
+      "owner": "Brad Wilcox",
       "why": "reports native auto-merge setting drift against the org-wide protected policy"
     },
     {
@@ -48,7 +52,7 @@
       "workflow": "actions-budget-alert.yml",
       "window_hours": 27,
       "min_runs_24h": 0,
-      "owner": "Engineer",
+      "owner": "Brad Wilcox",
       "why": "Actions minutes budget"
     },
     {
@@ -56,7 +60,7 @@
       "workflow": "org-secret-scan.yml",
       "window_hours": 27,
       "min_runs_24h": 0,
-      "owner": "Engineer",
+      "owner": "Brad Wilcox",
       "why": "gitleaks across the org"
     },
     {
@@ -64,7 +68,7 @@
       "workflow": "stale-snapshot-reaper.yml",
       "window_hours": 27,
       "min_runs_24h": 0,
-      "owner": "Engineer",
+      "owner": "Brad Wilcox",
       "why": "closes superseded snapshot PRs"
     },
     {
@@ -72,7 +76,7 @@
       "workflow": "pr-stale.yml",
       "window_hours": 27,
       "min_runs_24h": 0,
-      "owner": "Engineer",
+      "owner": "Brad Wilcox",
       "why": "org PR stale/close janitor (GAAA-3961)"
     },
     {
@@ -80,7 +84,7 @@
       "workflow": "monitor-health-canary.yml",
       "window_hours": 4,
       "min_runs_24h": 16,
-      "owner": "Engineer",
+      "owner": "Brad Wilcox",
       "why": "hourly no-op: forced-failure target and a direct measure of GitHub schedule delivery"
     },
     {
@@ -88,7 +92,7 @@
       "workflow": "stale-pr-sweep.yml",
       "window_hours": 27,
       "min_runs_24h": 0,
-      "owner": "Engineer",
+      "owner": "Brad Wilcox",
       "why": "daily stale PR nags"
     },
     {
@@ -96,7 +100,7 @@
       "workflow": "daily-pr-audit.yml",
       "window_hours": 27,
       "min_runs_24h": 0,
-      "owner": "Engineer",
+      "owner": "DevOps",
       "why": "daily PR-tooling audit (red until Brad sets GH_TOKEN_AUDIT + SLACK_WEBHOOK_URL)"
     },
     {
@@ -104,7 +108,7 @@
       "workflow": "workflow-heartbeat.yml",
       "window_hours": 27,
       "min_runs_24h": 0,
-      "owner": "Engineer",
+      "owner": "DevOps",
       "why": "AAAID-55 heartbeat for daily-pr-audit"
     },
     {
@@ -112,7 +116,7 @@
       "workflow": "sync-jira-data.yml",
       "window_hours": 27,
       "min_runs_24h": 0,
-      "owner": "Engineer",
+      "owner": "Client Agent",
       "why": "client dashboard Jira sync"
     },
     {
@@ -120,7 +124,7 @@
       "workflow": "sync-linear-data.yml",
       "window_hours": 27,
       "min_runs_24h": 0,
-      "owner": "Engineer",
+      "owner": "Client Agent",
       "why": "client dashboard Linear sync (OAuth app)"
     },
     {
@@ -128,7 +132,7 @@
       "workflow": "sync-horizon.yml",
       "window_hours": 27,
       "min_runs_24h": 0,
-      "owner": "Engineer",
+      "owner": "Client Agent",
       "why": "client dashboard horizon sync"
     },
     {
@@ -136,7 +140,7 @@
       "workflow": "sync-github-activity.yml",
       "window_hours": 27,
       "min_runs_24h": 0,
-      "owner": "Engineer",
+      "owner": "Client Agent",
       "why": "client dashboard GitHub activity backstop"
     },
     {
@@ -144,7 +148,7 @@
       "workflow": "sync-dashboard-docs.yml",
       "window_hours": 27,
       "min_runs_24h": 0,
-      "owner": "Engineer",
+      "owner": "Client Agent",
       "why": "client dashboard docs sync"
     },
     {
@@ -152,7 +156,7 @@
       "workflow": "dashboard-watchdog.yml",
       "window_hours": 27,
       "min_runs_24h": 0,
-      "owner": "Engineer",
+      "owner": "Client Agent",
       "why": "client's-eye watchdog; it cross-watches this reconciler"
     },
     {
@@ -160,7 +164,7 @@
       "workflow": "nightly-main.yml",
       "window_hours": 27,
       "min_runs_24h": 0,
-      "owner": "Engineer",
+      "owner": "Client Agent",
       "why": "nightly main CI"
     },
     {
@@ -168,7 +172,7 @@
       "workflow": "nightly-main.yml",
       "window_hours": 27,
       "min_runs_24h": 0,
-      "owner": "Engineer",
+      "owner": "AIOS",
       "why": "nightly main CI"
     },
     {
@@ -176,7 +180,7 @@
       "workflow": "nightly-main.yml",
       "window_hours": 27,
       "min_runs_24h": 0,
-      "owner": "Engineer",
+      "owner": "AIOS",
       "why": "nightly main CI"
     },
     {
@@ -184,7 +188,7 @@
       "workflow": "nightly-main.yml",
       "window_hours": 27,
       "min_runs_24h": 0,
-      "owner": "Engineer",
+      "owner": "AIOS",
       "why": "nightly main CI"
     },
     {
@@ -192,7 +196,7 @@
       "workflow": "nightly-main.yml",
       "window_hours": 27,
       "min_runs_24h": 0,
-      "owner": "Engineer",
+      "owner": "Roof Data",
       "why": "nightly main CI"
     },
     {
@@ -200,7 +204,7 @@
       "workflow": "nightly-main.yml",
       "window_hours": 27,
       "min_runs_24h": 0,
-      "owner": "Engineer",
+      "owner": "Client Agent",
       "why": "nightly main CI"
     },
     {
@@ -208,7 +212,7 @@
       "workflow": "nightly-main.yml",
       "window_hours": 27,
       "min_runs_24h": 0,
-      "owner": "Engineer",
+      "owner": "Brad Wilcox",
       "why": "nightly main CI"
     },
     {
@@ -216,7 +220,7 @@
       "workflow": "smoke-e2e.yml",
       "window_hours": 27,
       "min_runs_24h": 0,
-      "owner": "Engineer",
+      "owner": "Client Agent",
       "why": "production smoke E2E"
     },
     {
@@ -224,7 +228,7 @@
       "workflow": "nightly-e2e.yml",
       "window_hours": 27,
       "min_runs_24h": 0,
-      "owner": "Engineer",
+      "owner": "Client Agent",
       "why": "production smoke E2E"
     },
     {
@@ -232,7 +236,7 @@
       "workflow": "signin-e2e.yml",
       "window_hours": 27,
       "min_runs_24h": 0,
-      "owner": "Engineer",
+      "owner": "Client Agent",
       "why": "production sign-in E2E"
     },
     {
@@ -240,7 +244,7 @@
       "workflow": "backup-turso.yml",
       "window_hours": 27,
       "min_runs_24h": 0,
-      "owner": "Engineer",
+      "owner": "DevOps",
       "why": "Turso database backup"
     },
     {
@@ -248,7 +252,7 @@
       "workflow": "ingest.yml",
       "window_hours": 27,
       "min_runs_24h": 0,
-      "owner": "Engineer",
+      "owner": "Founder",
       "why": "Instagram dashboard's daily import"
     },
     {
@@ -256,7 +260,7 @@
       "workflow": "freshness.yml",
       "window_hours": 27,
       "min_runs_24h": 0,
-      "owner": "Engineer",
+      "owner": "Founder",
       "why": "import freshness check (proves the job ran, not that the data is fresh: it always exits 0)"
     }
   ],
@@ -268,7 +272,7 @@
     "policy_path": "gate/policy/gate-policy.json",
     "policy_ref": "main",
     "deploy_grace_hours": 6,
-    "owner": "Engineer"
+    "owner": "Brad Wilcox"
   },
   "codex_blockers": {
     "check_name": "agency-delivery/gate",
@@ -286,6 +290,6 @@
       "do not merge",
       "blocked"
     ],
-    "owner": "Engineer"
+    "owner": "Brad Wilcox"
   }
 }

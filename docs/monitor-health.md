@@ -100,6 +100,70 @@ The findings now live in Linear (private), not in an issue in this public
 repository. Run summaries and logs here still name private repositories and
 workflow files, with no titles, logs or secret material.
 
+## Owners, age, and escalation (GAAA-7660)
+
+The rolling issue stays assigned to Engineer. Brad's rule is that every Linear
+issue goes to Engineer, and that assignee is the `linear.assignee_id` in the
+watch list. Each finding names a different owner: a person or a team role, never
+the generic Engineer. The owner is who acts on that failing job.
+
+| Owner | What they own | Why this name |
+|---|---|---|
+| Brad Wilcox | Every `.github` workflow, `gate_health`, `codex_blockers`, `aaa-pr-bot` `stale-pr-sweep.yml`, `aaa-hooks` `nightly-main.yml`, and the reconciler's own `read_error` | Accountable `.github` repository owner (`docs/rollout-monitor.md`, confirmed 2026-10-02). The gate, the Codex sweep, and the delivery CLI are that control plane. |
+| DevOps | `aaa-internal-dashboard` (`daily-pr-audit.yml`, `workflow-heartbeat.yml`) and `invoice-tracker` `backup-turso.yml` | Internal ops surfaces on the DevOps lane (Linear project aaa-devops). |
+| Client Agent | `aaa-client-dashboard`, `ptg-content-generator`, `opportunity-builder`, `au-group`, `fas-portal` | Linear team Client Agent Grok Team (GPM) owns client product work. |
+| AIOS | `aios-cdp`, `aios-signals-app`, `aios-iq-app` | Linear team AIOS Agent Grok Team. |
+| Roof Data | `roofdata` `nightly-main.yml` | Linear team Roof Data Team. |
+| Founder | `thu-tides-ig` (`ingest.yml`, `freshness.yml`) | Linear team Founder Grok Team owns Thu Tides. |
+
+`owners` in the watch list maps a person to a Linear user id. A card opened for
+an aged finding is assigned to that user. A role with no id is still named in
+the card title and is left unassigned rather than assigned to Engineer.
+
+**First seen.** Each finding key stores `first_seen` (UTC, `YYYY-MM-DDTHH:MM:SSZ`)
+inside the hidden state marker, next to the key, message, and owner. The next
+run keeps that timestamp. A key that was not in the marker starts at the current
+run. Age is how long the finding has been open, not the age of the workflow run
+already described in the message. The bullet shows it as
+`(owner: Brad Wilcox, age 2d 2h since 2026-12-09T11:00:00Z)`.
+
+**48 hours.** When any finding that is not marked `accepted` or `closed` is
+older than 48 hours, the rolling issue's Linear priority is set to High (2).
+Otherwise the reconciler sets Medium (3). The description says which of the two
+it applied. A refresh that does not change the set of keys still updates the
+priority, because a finding can cross 48 hours between runs.
+
+**7 days.** A finding older than 7 days must point at a named owner card, or
+its watch-list entry (or a previous run) must mark it `accepted` or `closed`.
+The bullet says `>7d: needs a named owner card, or mark accepted or closed`
+until one of those is true. `disposition` on a watch-list entry applies to
+every finding that entry produces. Set it to `accepted` or `closed` when the
+failure is known and should stop escalating. An `owner_card` on the entry
+(a Linear identifier) points the finding at a card that was opened by hand.
+
+**Dedup.** Before opening a card, the reconciler loads every issue labelled
+`monitor-health-owner` (not `monitor-health`, so it cannot be mistaken for the
+rolling issue), paging past the first 50. Each card's description ends with
+`<!-- monitor-health-owner-key:<hex> -->`, where `<hex>` is the finding key
+encoded the same way as the rolling state marker. The match is that whole
+token, so Linear escaping `_` `[]` `*` cannot hide it and `repo#1` does not
+match `repo#10`. An open match is linked (`GAAA-1234`) and no second card is
+opened. The link is read again every run: when that card is completed or
+canceled at or after the finding's `first_seen` (using `completedAt`,
+`canceledAt`, then `updatedAt` or `createdAt`), the finding is marked `closed`
+and stops holding the rolling issue at High. A closed card from before
+`first_seen` is an earlier incident and does not settle a recurrence. When
+nothing matches this incident and the finding is past 7 days, one card is
+opened, titled `Monitor Health owner: <owner> — <subject>`, assigned from
+`owners` when the name is listed there. Carried-forward findings (a read
+failed, so last run's row is kept) are assigned from `owners` again before
+that card is opened. A failed lookup does not open a card and fails the run
+after the rolling issue is updated. An all-clear run does not look cards up.
+A dry run renders the owner, the age, and the priority line, and writes nothing.
+
+Slack posting is unchanged: #dev-ops already receives the finding set when it
+changes. Those lines include the owner and the age.
+
 ## Who watches the watcher
 
 - `aaa-client-dashboard` `dashboard-watchdog.yml` (daily, 15:00 UTC; companion

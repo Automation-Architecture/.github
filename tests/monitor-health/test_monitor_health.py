@@ -446,6 +446,7 @@ class FakeAlerts:
         self.ops = []
         self.posts = []
         self.fail = {}
+        self.owner_cards = []
 
     def _check(self, op):
         if op in self.fail:
@@ -456,22 +457,39 @@ class FakeAlerts:
         found = [i for i in self.issues if i["label"] == label and i["state"] == "open"]
         return min(found, key=lambda i: i["n"]) if found else None
 
-    def create(self, title, body, label):
+    def find_owner_cards(self):
+        self._check("owner_cards")
+        return list(self.owner_cards)
+
+    def create(self, title, body, label, priority=None):
         self._check("create")
         n = len(self.issues) + 1
         issue = {"id": f"i{n}", "n": n, "url": f"https://linear.app/acme/issue/OPS-{n}", "title": title,
                  "body": body, "label": label, "state": "open"}
+        if priority is not None:
+            issue["priority"] = priority
         self.issues.append(issue)
         self.ops.append(("create", label))
         return issue
 
-    def update(self, issue, title=None, body=None):
+    def create_owned(self, title, body, assignee_id=None):
+        self._check("create_owned")
+        issue = self.create(title, body, mh.OWNER_LABEL)
+        issue["assignee"] = assignee_id
+        issue["identifier"] = f"GAAA-{issue['n']}"
+        self.owner_cards.append({"id": issue["id"], "identifier": issue["identifier"], "url": issue["url"],
+                                 "body": body, "title": title, "state": "unstarted"})
+        return issue
+
+    def update(self, issue, title=None, body=None, priority=None):
         self._check("update")
         self.ops.append(("update", issue["id"]))
         if title is not None:
             issue["title"] = title
         if body is not None:
             issue["body"] = body
+        if priority is not None:
+            issue["priority"] = priority
 
     def comment(self, issue, body):
         self._check("comment")
@@ -720,6 +738,17 @@ class FakeLinear:
         self.calls.append((query, variables or {}))
         if query.startswith("query($team:ID!,$label:String!){issues"):
             return {"issues": {"nodes": self.issues}}
+        if "description:{contains" in query:
+            if getattr(self, "owner_always_next", False):
+                n = sum(1 for q, _ in self.calls if "description:{contains" in q)
+                return {"issues": {"nodes": [], "pageInfo": {"hasNextPage": True, "endCursor": f"p{n}"}}}
+            pages = getattr(self, "owner_pages", None)
+            if pages is not None:
+                after = (variables or {}).get("after")
+                page = next(p for p in pages if p["after"] == after)
+                return {"issues": {"nodes": page["nodes"], "pageInfo": page["pageInfo"]}}
+            return {"issues": {"nodes": getattr(self, "owner_nodes", []),
+                               "pageInfo": {"hasNextPage": False, "endCursor": None}}}
         if "labels(filter" in query:
             return {"team": {"labels": {"nodes": [{"id": l} for l in self.labels]}}}
         if "issueLabelCreate" in query:
@@ -796,6 +825,75 @@ class LinearTrackerTests(unittest.TestCase):
         issue = {"id": "x1", "body": "old"}
         mh.LinearTracker(FakeLinear(), "team-1").update(issue, body="new")
         self.assertEqual(issue["body"], "new")
+
+    def test_update_sends_priority(self):
+        call = FakeLinear()
+        issue = {"id": "x1", "body": "old"}
+        mh.LinearTracker(call, "team-1").update(issue, body="new", priority=mh.PRIORITY_HIGH)
+        fields = next(v["i"] for q, v in call.calls if "issueUpdate" in q)
+        self.assertEqual(fields["priority"], mh.PRIORITY_HIGH)
+        self.assertEqual(issue["priority"], mh.PRIORITY_HIGH)
+
+    def test_create_owned_names_the_owner_and_skips_engineer(self):
+        call = FakeLinear(labels=["lbl-1"])
+        issue = mh.LinearTracker(call, "team-1", "proj-1", "engineer-id").create_owned(
+            "Monitor Health owner: Brad Wilcox — r/a.yml", "body", "user-brad")
+        fields = next(v["i"] for q, v in call.calls if "issueCreate" in q)
+        self.assertEqual(fields["assigneeId"], "user-brad")
+        self.assertEqual(fields["labelIds"], ["lbl-1"])
+        self.assertNotIn("engineer-id", fields.values())
+        self.assertEqual(issue["body"], "body")
+        unassigned = FakeLinear(labels=["lbl-1"])
+        mh.LinearTracker(unassigned, "team-1", "proj-1", "engineer-id").create_owned("T", "B", None)
+        fields = next(v["i"] for q, v in unassigned.calls if "issueCreate" in q)
+        self.assertNotIn("assigneeId", fields)
+
+    def test_find_owner_cards_reads_the_marker_search(self):
+        call = FakeLinear()
+        call.owner_nodes = [{"id": "c1", "identifier": "GAAA-9", "url": "https://linear.app/x",
+                             "description": "<!-- monitor-health-owner-key:6c617374 -->",
+                             "createdAt": "2026-09-01T00:00:00Z", "updatedAt": "2026-10-01T00:00:00Z",
+                             "completedAt": "2026-10-02T00:00:00Z", "canceledAt": None,
+                             "state": {"type": "completed"}}]
+        cards = mh.LinearTracker(call, "team-1").find_owner_cards()
+        q, v = call.calls[0]
+        self.assertIn("description:{contains:$q}", q)
+        self.assertIn("labels:{name:{eq:$label}}", q)
+        self.assertIn("pageInfo{hasNextPage endCursor}", q)
+        self.assertIn("completedAt", q)
+        self.assertIn("canceledAt", q)
+        self.assertEqual(v["q"], mh.OWNER_CARD_MARKER)
+        self.assertEqual(v["label"], mh.OWNER_LABEL)
+        self.assertEqual(cards[0]["identifier"], "GAAA-9")
+        self.assertEqual(cards[0]["state"], "completed")
+        self.assertEqual(cards[0]["closed_at"], "2026-10-02T00:00:00Z")
+
+    def test_find_owner_cards_pages_past_fifty(self):
+        call = FakeLinear()
+        node = lambda ident, state: {
+            "id": ident, "identifier": ident, "url": f"https://linear.app/x/{ident}",
+            "description": "<!-- monitor-health-owner-key:61 -->",
+            "createdAt": "2026-09-01T00:00:00Z", "updatedAt": "2026-10-01T00:00:00Z",
+            "completedAt": None, "canceledAt": None, "state": {"type": state}}
+        call.owner_pages = [
+            {"after": None, "nodes": [node("GAAA-1", "started")],
+             "pageInfo": {"hasNextPage": True, "endCursor": "c2"}},
+            {"after": "c2", "nodes": [node("GAAA-2", "canceled")],
+             "pageInfo": {"hasNextPage": False, "endCursor": None}},
+        ]
+        cards = mh.LinearTracker(call, "team-1").find_owner_cards()
+        self.assertEqual([c["identifier"] for c in cards], ["GAAA-1", "GAAA-2"])
+        self.assertEqual(len(call.calls), 2)
+        self.assertIsNone(call.calls[0][1]["after"])
+        self.assertEqual(call.calls[1][1]["after"], "c2")
+        self.assertEqual(call.calls[0][1]["label"], mh.OWNER_LABEL)
+
+    def test_find_owner_cards_refuses_a_truncated_page(self):
+        call = FakeLinear()
+        call.owner_always_next = True
+        with self.assertRaises(mh.ReadError):
+            mh.LinearTracker(call, "team-1").find_owner_cards()
+        self.assertEqual(len(call.calls), mh.OWNER_CARD_PAGE_LIMIT)
 
 
 class SlackPost(unittest.TestCase):
@@ -931,6 +1029,8 @@ class WatchList(unittest.TestCase):
             key = (e["repo"], e["workflow"])
             self.assertNotIn(key, seen)
             seen.add(key)
+            self.assertTrue(e["owner"].strip())
+            self.assertNotEqual(e["owner"].strip().lower(), "engineer", e)
         self.assertNotIn((".github", "doc-auto-merge-sweep.yml"), seen)  # retired by Gate v3
         self.assertIn(("aaa-client-dashboard", "sync-linear-data.yml"), seen)
         self.assertNotIn((".github", "monitor-health.yml"), seen)  # cross-watched by the dashboard watchdog
@@ -940,11 +1040,360 @@ class WatchList(unittest.TestCase):
         self.assertTrue(cfg["linear"]["team_id"] and cfg["linear"]["assignee_id"])
         self.assertRegex(cfg["slack_channel"], r"^C[A-Z0-9]{8,}$")  # a channel ID: chat.postMessage needs no lookup
 
+    def test_named_owners_cover_gate_codex_and_reconciler(self):
+        cfg = json.loads((ROOT / "monitor-health" / "watchlist.json").read_text())
+        for block in (cfg["gate_health"], cfg["codex_blockers"]):
+            self.assertNotEqual(block["owner"].strip().lower(), "engineer", block["name"] if "name" in block else "codex")
+        self.assertNotEqual(cfg["owner"].strip().lower(), "engineer")
+        self.assertEqual(cfg["owners"]["Brad Wilcox"], "4cb4ffe5-3ad6-49c0-a01f-fabdf83d1ab6")
+        named = {e["owner"] for e in cfg["workflows"]} | {cfg["gate_health"]["owner"], cfg["codex_blockers"]["owner"], cfg["owner"]}
+        self.assertIn("Brad Wilcox", named)
+
     def test_local_workflows_in_watchlist_exist(self):
         cfg = json.loads((ROOT / "monitor-health" / "watchlist.json").read_text())
         for e in cfg["workflows"]:
             if e["repo"] == ".github":
                 self.assertTrue((ROOT / ".github" / "workflows" / e["workflow"]).exists(), e["workflow"])
+
+
+class AgeAndOwners(unittest.TestCase):
+    """GAAA-7660: first-seen persistence, 48h High priority, 7-day flag, dedup."""
+
+    def finding(self, owner="Brad Wilcox", **kw):
+        return mh.finding("last_run_failed", "r/a.yml", "failed", owner=owner, **kw)
+
+    def seeded(self, hours_ago, owner="Brad Wilcox", **extra):
+        row = self.finding(owner=owner, **extra)
+        row["first_seen"] = mh.iso(NOW - dt.timedelta(hours=hours_ago))
+        _, body = mh.render_issue([row], NOW, "run", True)
+        issue = {"id": "i1", "n": 1, "url": "https://linear.app/acme/issue/OPS-1", "title": "t",
+                 "body": body, "label": mh.LABEL, "state": "open"}
+        return row, issue
+
+    def test_first_seen_persists_across_runs(self):
+        _, issue = self.seeded(10)
+        fresh = self.finding()
+        mh.stamp_first_seen([fresh], issue, NOW)
+        self.assertEqual(fresh["first_seen"], mh.iso(NOW - dt.timedelta(hours=10)))
+        self.assertAlmostEqual(fresh["age_hours"], 10, places=5)
+        _, again = mh.render_issue([fresh], NOW, "run", True)
+        restored = self.finding()
+        mh.stamp_first_seen([restored], {"body": again}, NOW + dt.timedelta(hours=3))
+        self.assertEqual(restored["first_seen"], mh.iso(NOW - dt.timedelta(hours=10)))
+        self.assertAlmostEqual(restored["age_hours"], 13, places=5)
+
+    def test_new_finding_starts_the_clock_now(self):
+        fresh = self.finding()
+        mh.stamp_first_seen([fresh], None, NOW)
+        self.assertEqual(fresh["first_seen"], mh.iso(NOW))
+        self.assertEqual(fresh["age_hours"], 0)
+        self.assertNotIn("needs_owner_card", fresh)
+
+    def test_render_shows_named_owner_and_age(self):
+        row = self.finding(owner="Client Agent")
+        mh.stamp_first_seen([row], None, NOW - dt.timedelta(hours=50))
+        # stamp with no history starts at that clock; age against NOW is the display
+        row["first_seen"] = mh.iso(NOW - dt.timedelta(hours=50))
+        row["age_hours"] = 50
+        text = mh.render_findings([row])
+        self.assertIn("owner: Client Agent", text)
+        self.assertIn("age 2d 2h", text)
+        self.assertIn(row["first_seen"], text)
+        _, body = mh.render_issue([row], NOW, "run", True)
+        self.assertIn("Priority: High", body)
+        self.assertIn("owner: Client Agent", body)
+        self.assertIn("age 2d 2h", body)
+
+    def test_priority_high_only_after_48_hours(self):
+        young = self.finding()
+        young["age_hours"] = 48
+        self.assertEqual(mh.priority_for([young]), mh.PRIORITY_MEDIUM)
+        old = self.finding()
+        old["age_hours"] = 48.01
+        self.assertEqual(mh.priority_for([old]), mh.PRIORITY_HIGH)
+        accepted = self.finding(disposition="accepted")
+        accepted["age_hours"] = 100
+        self.assertEqual(mh.priority_for([accepted]), mh.PRIORITY_MEDIUM)
+
+    def test_seven_day_flag_without_card_or_disposition(self):
+        row = self.finding(owner="Roof Data")
+        row["age_hours"] = 7 * 24
+        mh.flag_aged(row)
+        self.assertNotIn("needs_owner_card", row)
+        row["age_hours"] = 7 * 24 + 0.1
+        mh.flag_aged(row)
+        self.assertTrue(row["needs_owner_card"])
+        text = mh.render_findings([row])
+        self.assertIn(">7d: needs a named owner card", text)
+        self.assertIn("owner: Roof Data", text)
+
+    def test_seven_day_accepted_or_owner_card_is_not_flagged(self):
+        accepted = self.finding(disposition="accepted")
+        accepted["age_hours"] = 200
+        mh.flag_aged(accepted)
+        self.assertNotIn("needs_owner_card", accepted)
+        self.assertIn("accepted", mh.render_findings([accepted]))
+        linked = self.finding()
+        linked["age_hours"] = 200
+        linked["owner_card"] = {"identifier": "GAAA-9", "url": "https://linear.app/acme/issue/GAAA-9"}
+        mh.flag_aged(linked)
+        self.assertNotIn("needs_owner_card", linked)
+        self.assertIn("GAAA-9", mh.render_findings([linked]))
+
+    def test_existing_card_is_linked_and_not_duplicated(self):
+        row = self.finding(owner="AIOS")
+        marker = mh.owner_marker(row["key"])
+        cards = [{"id": "c1", "identifier": "GAAA-42", "url": "https://linear.app/acme/issue/GAAA-42",
+                  "body": f"<!-- {marker} -->", "state": "started"}]
+        row["age_hours"] = 200
+        mh.link_existing_cards([row], cards)
+        self.assertEqual(row["owner_card"]["identifier"], "GAAA-42")
+        self.assertNotIn("needs_owner_card", row)
+        alerts = FakeAlerts()
+        alerts.owner_cards = cards
+        _, issue = self.seeded(24 * 8, owner="AIOS")
+        alerts.issues.append(issue)
+        fresh = self.finding(owner="AIOS")
+        mh.deliver([fresh], tracker=alerts, post=alerts.post, slack_channel="", run_url="run",
+                   now=NOW, dry_run=False, log=lambda s: None)
+        self.assertIn("GAAA-42", issue["body"])
+        self.assertFalse(any(op[1] == mh.OWNER_LABEL for op in alerts.ops))
+        self.assertEqual(issue["priority"], mh.PRIORITY_HIGH)
+
+    def test_closed_owner_card_marks_the_finding_closed(self):
+        row = self.finding()
+        row["first_seen"] = mh.iso(NOW - dt.timedelta(days=10))
+        row["age_hours"] = 200
+        marker = mh.owner_marker(row["key"])
+        cards = [{"identifier": "GAAA-7", "url": "https://linear.app/acme/issue/GAAA-7",
+                  "body": f"<!-- {marker} -->", "state": "completed",
+                  "closed_at": mh.iso(NOW - dt.timedelta(hours=3))}]
+        mh.link_existing_cards([row], cards)
+        self.assertEqual(row["disposition"], "closed")
+        self.assertNotIn("needs_owner_card", row)
+        self.assertEqual(mh.priority_for([row]), mh.PRIORITY_MEDIUM)
+
+    def test_marker_is_hex_and_matches_the_whole_token(self):
+        key = "last_run_failed:r/a.yml"
+        short = "gate_check_missing:app#1"
+        longer = "gate_check_missing:app#10"
+        marker = mh.owner_marker(key)
+        self.assertTrue(marker.startswith(mh.OWNER_CARD_MARKER))
+        self.assertNotRegex(marker[len(mh.OWNER_CARD_MARKER):], r"[^0-9a-f]")
+        # The shorter key's hex is a prefix of the longer key's hex, which is
+        # why the match has to be the whole token.
+        self.assertTrue(longer.encode().hex().startswith(short.encode().hex()))
+        self.assertNotEqual(short.encode().hex(), longer.encode().hex())
+
+        def aged(finding_key):
+            row = self.finding(key=finding_key)
+            row["first_seen"] = mh.iso(NOW - dt.timedelta(days=10))
+            row["age_hours"] = 240
+            return row
+
+        # Linear escapes `_` in a raw key, so a comment that still holds the
+        # raw text does not match. The hex token does, even beside escaped text.
+        escaped = "<!-- monitor-health-owner-key:last\\_run\\_failed:r/a.yml -->"
+        missed = aged(key)
+        mh.link_existing_cards([missed], [{"identifier": "GAAA-1", "body": escaped, "state": "started"}])
+        self.assertNotIn("owner_card", missed)
+        self.assertTrue(missed.get("needs_owner_card"))
+
+        hit = aged(key)
+        body = f"see last\\_run\\_failed\n<!-- {marker} -->"
+        mh.link_existing_cards([hit], [{"identifier": "GAAA-2", "body": body, "state": "started"}])
+        self.assertEqual(hit["owner_card"]["identifier"], "GAAA-2")
+
+        # repo#1 must not link the card opened for repo#10.
+        prefix = aged(short)
+        mh.link_existing_cards([prefix], [{
+            "identifier": "GAAA-10", "body": f"<!-- {mh.owner_marker(longer)} -->", "state": "started"}])
+        self.assertNotIn("owner_card", prefix)
+        self.assertTrue(prefix.get("needs_owner_card"))
+        exact = aged(longer)
+        mh.link_existing_cards([exact], [{
+            "identifier": "GAAA-10", "body": f"<!-- {mh.owner_marker(longer)} -->", "state": "started"}])
+        self.assertEqual(exact["owner_card"]["identifier"], "GAAA-10")
+
+    def test_already_linked_card_is_refreshed_when_closed(self):
+        row = self.finding()
+        row["first_seen"] = mh.iso(NOW - dt.timedelta(days=10))
+        row["age_hours"] = 240
+        row["owner_card"] = {"identifier": "GAAA-9", "url": "https://linear.app/acme/issue/GAAA-9"}
+        marker = mh.owner_marker(row["key"])
+        cards = [{"identifier": "GAAA-9", "url": "https://linear.app/acme/issue/GAAA-9",
+                  "body": f"<!-- {marker} -->", "state": "completed",
+                  "closed_at": mh.iso(NOW - dt.timedelta(hours=2))}]
+        mh.link_existing_cards([row], cards)
+        self.assertEqual(row["disposition"], "closed")
+        self.assertEqual(row["owner_card"]["identifier"], "GAAA-9")
+        self.assertEqual(mh.priority_for([row]), mh.PRIORITY_MEDIUM)
+
+        canceled = self.finding()
+        canceled["first_seen"] = row["first_seen"]
+        canceled["age_hours"] = 240
+        canceled["owner_card"] = {"identifier": "GAAA-8"}
+        canceled["disposition"] = "closed"
+        mh.link_existing_cards([canceled], [{
+            "identifier": "GAAA-8", "body": f"<!-- {mh.owner_marker(canceled['key'])} -->",
+            "state": "started"}])
+        self.assertNotIn("disposition", canceled)
+
+        # A close Linear reports without a timestamp still counts when it is
+        # the card this incident already linked.
+        quiet = self.finding()
+        quiet["first_seen"] = row["first_seen"]
+        quiet["age_hours"] = 240
+        quiet["owner_card"] = {"identifier": "GAAA-6"}
+        mh.link_existing_cards([quiet], [{
+            "identifier": "GAAA-6", "body": f"<!-- {mh.owner_marker(quiet['key'])} -->",
+            "state": "canceled"}])
+        self.assertEqual(quiet["disposition"], "closed")
+
+    def test_closing_a_linked_card_clears_high_priority_on_the_next_run(self):
+        alerts = FakeAlerts()
+        _, issue = self.seeded(24 * 8, owner="Brad Wilcox", owner_id="user-brad")
+        alerts.issues.append(issue)
+        mh.deliver([self.finding(owner="Brad Wilcox", owner_id="user-brad")], tracker=alerts, post=alerts.post,
+                   slack_channel="", run_url="run", now=NOW, dry_run=False, log=lambda s: None)
+        self.assertEqual(issue["priority"], mh.PRIORITY_HIGH)
+        owned = alerts.owner_cards[0]
+        owned["state"] = "completed"
+        owned["closed_at"] = mh.iso(NOW)
+        mh.deliver([self.finding(owner="Brad Wilcox", owner_id="user-brad")], tracker=alerts, post=alerts.post,
+                   slack_channel="", run_url="run", now=NOW, dry_run=False, log=lambda s: None)
+        self.assertEqual(issue["priority"], mh.PRIORITY_MEDIUM)
+        self.assertIn("closed", issue["body"])
+        self.assertEqual(len(alerts.owner_cards), 1)
+
+    def test_historical_closed_card_does_not_silence_a_recurrence(self):
+        row = self.finding()
+        row["first_seen"] = mh.iso(NOW - dt.timedelta(hours=1))
+        row["age_hours"] = 240
+        row["owner_card"] = {"identifier": "GAAA-OLD"}
+        marker = mh.owner_marker(row["key"])
+        cards = [{"identifier": "GAAA-OLD", "url": "https://linear.app/acme/issue/GAAA-OLD",
+                  "body": f"<!-- {marker} -->", "state": "completed",
+                  "closed_at": mh.iso(NOW - dt.timedelta(days=40)),
+                  "updated_at": mh.iso(NOW)}]
+        mh.link_existing_cards([row], cards)
+        self.assertNotIn("disposition", row)
+        self.assertNotIn("owner_card", row)
+        self.assertTrue(row["needs_owner_card"])
+        self.assertEqual(mh.priority_for([row]), mh.PRIORITY_HIGH)
+
+    def test_all_clear_skips_owner_card_lookup(self):
+        alerts = FakeAlerts()
+        alerts.fail["owner_cards"] = mh.ReadError("should not be called")
+        _, issue = self.seeded(1)
+        alerts.issues.append(issue)
+        mh.deliver([], tracker=alerts, post=alerts.post, slack_channel="", run_url="run",
+                   now=NOW, dry_run=False, log=lambda s: None)
+        self.assertEqual(issue["state"], "closed")
+
+    def test_carried_finding_is_assigned_from_the_owners_map(self):
+        alerts = FakeAlerts()
+        old = mh.finding("last_run_failed", "r/kept.yml", "failed", owner="Brad Wilcox")
+        old["first_seen"] = mh.iso(NOW - dt.timedelta(days=8))
+        _, body = mh.render_issue([old], NOW, "run", True)
+        issue = {"id": "i1", "n": 1, "url": "https://linear.app/acme/issue/OPS-1", "title": "t",
+                 "body": body, "label": mh.LABEL, "state": "open"}
+        alerts.issues.append(issue)
+        fresh = mh.finding("read_error", "reconciler", "reads failed", owner="DevOps")
+        mh.deliver([fresh], tracker=alerts, post=alerts.post, slack_channel="", run_url="run",
+                   now=NOW, dry_run=False, log=lambda s: None, incomplete=True,
+                   owners={"Brad Wilcox": "user-brad"})
+        owned = [i for i in alerts.issues if i["label"] == mh.OWNER_LABEL]
+        self.assertEqual(len(owned), 1)
+        self.assertEqual(owned[0]["assignee"], "user-brad")
+        self.assertIn("r/kept.yml", owned[0]["title"])
+
+    def test_seven_day_opens_one_owner_card_assigned_to_the_named_user(self):
+        alerts = FakeAlerts()
+        _, issue = self.seeded(24 * 8, owner="Brad Wilcox", owner_id="user-brad")
+        alerts.issues.append(issue)
+        fresh = self.finding(owner="Brad Wilcox", owner_id="user-brad")
+        mh.deliver([fresh], tracker=alerts, post=alerts.post, slack_channel="", run_url="run",
+                   now=NOW, dry_run=False, log=lambda s: None)
+        owned = [i for i in alerts.issues if i["label"] == mh.OWNER_LABEL]
+        self.assertEqual(len(owned), 1)
+        self.assertEqual(owned[0]["assignee"], "user-brad")
+        self.assertIn("Brad Wilcox", owned[0]["title"])
+        self.assertIn(mh.owner_marker(fresh["key"]), owned[0]["body"])
+        self.assertIn(owned[0]["identifier"], issue["body"])
+        alerts.ops.clear()
+        again = self.finding(owner="Brad Wilcox", owner_id="user-brad")
+        mh.deliver([again], tracker=alerts, post=alerts.post, slack_channel="", run_url="run",
+                   now=NOW, dry_run=False, log=lambda s: None)
+        self.assertEqual(len([i for i in alerts.issues if i["label"] == mh.OWNER_LABEL]), 1)
+
+    def test_dry_run_renders_owner_and_age_without_writes(self):
+        alerts = FakeAlerts()
+        _, issue = self.seeded(30, owner="Founder")
+        alerts.issues.append(issue)
+        fresh = self.finding(owner="Founder")
+        out = []
+        mh.deliver([fresh], tracker=alerts, post=alerts.post, slack_channel="C123", run_url="run",
+                   now=NOW, dry_run=True, log=out.append)
+        self.assertEqual(alerts.ops, [])
+        self.assertEqual(alerts.posts, [])
+        rendered = "\n".join(out)
+        self.assertIn("owner: Founder", rendered)
+        self.assertIn("age", rendered)
+        self.assertIn("since " + mh.iso(NOW - dt.timedelta(hours=30)), rendered)
+        self.assertIn("Priority: Medium", rendered)
+
+    def test_deliver_sets_medium_priority_for_a_young_finding(self):
+        alerts = FakeAlerts()
+        mh.deliver([self.finding(owner="DevOps")], tracker=alerts, post=alerts.post, slack_channel="",
+                   run_url="run", now=NOW, dry_run=False, log=lambda s: None)
+        self.assertEqual(alerts.issues[0]["priority"], mh.PRIORITY_MEDIUM)
+        self.assertIn("owner: DevOps", alerts.issues[0]["body"])
+        self.assertIn("age 0m", alerts.issues[0]["body"])
+
+    def test_lookup_failure_does_not_open_a_card(self):
+        alerts = FakeAlerts()
+        alerts.fail["owner_cards"] = mh.ReadError("Linear owner-card lookup: down")
+        _, issue = self.seeded(24 * 9, owner="Client Agent")
+        alerts.issues.append(issue)
+        out = []
+        with self.assertRaises(mh.AlertError):
+            mh.deliver([self.finding(owner="Client Agent")], tracker=alerts, post=alerts.post, slack_channel="",
+                       run_url="run", now=NOW, dry_run=False, log=out.append)
+        # Lookup failed before any create, so the rolling card is still updated and the finding stays flagged.
+        self.assertTrue(any("owner-card lookup failed" in line for line in out))
+        self.assertIn(">7d: needs a named owner card", issue["body"])
+        self.assertFalse(any(op[1] == mh.OWNER_LABEL for op in alerts.ops))
+
+
+class ForcedFailureDryRun(unittest.TestCase):
+    """Mock a failed scheduled run and render the rolling card. No Linear or Slack writes."""
+
+    def test_canary_failure_names_owner_and_age(self):
+        cfg = json.loads((ROOT / "monitor-health" / "watchlist.json").read_text())
+        entry = next(e for e in cfg["workflows"] if e["workflow"] == "monitor-health-canary.yml")
+        cfg["org"] = ORG
+        cfg["workflows"] = [entry]
+        cfg.pop("gate_health", None)
+        cfg.pop("codex_blockers", None)
+        routes = wf_routes(".github", "monitor-health-canary.yml", runs=[run(9, 1, "failure")], count=20)
+        alerts = FakeAlerts()
+        out = []
+        import tempfile
+        cfg_path = pathlib.Path(tempfile.mkdtemp()) / "w.json"
+        cfg_path.write_text(json.dumps(cfg))
+        rc = mh.main(["--config", str(cfg_path)], read=FakeRead(routes), tracker=alerts, post=alerts.post,
+                     now=NOW, sleep=no_sleep, env={"DRY_RUN": "true", "RUN_URL": "https://run/forced"},
+                     out=out.append)
+        self.assertEqual(rc, 0)
+        self.assertEqual(alerts.ops, [])
+        self.assertEqual(alerts.posts, [])
+        rendered = "\n".join(out)
+        self.assertIn(f"owner: {entry['owner']}", rendered)
+        self.assertNotIn("owner: Engineer", rendered)
+        self.assertIn("age 0m", rendered)
+        self.assertIn("Priority: Medium", rendered)
+        self.assertIn("monitor-health-canary.yml", rendered)
 
 
 if __name__ == "__main__":
