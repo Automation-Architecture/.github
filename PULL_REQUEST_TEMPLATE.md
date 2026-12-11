@@ -14,6 +14,8 @@ Owner: <!-- the session that opened this PR: run `aaa-owner` (e.g. claude-code:2
 
 List tests and acceptance evidence for this head.
 
+- [ ] Updated `docs/` (or confirmed no documentation change needed)
+
 Risk: <!-- What could break and how to roll back. Required for risky paths (auth, permissions, billing, database migrations, gate config), e.g. "adds a nullable column to orders; no backfill; roll back by dropping it". -->
 
 ## Merge
