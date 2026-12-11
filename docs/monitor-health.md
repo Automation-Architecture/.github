@@ -141,17 +141,25 @@ every finding that entry produces. Set it to `accepted` or `closed` when the
 failure is known and should stop escalating. An `owner_card` on the entry
 (a Linear identifier) points the finding at a card that was opened by hand.
 
-**Dedup.** Before opening a card, the reconciler searches the team for issues
-whose description contains `monitor-health-owner-key:<finding key>` (label
-`monitor-health-owner`, not `monitor-health`, so the card cannot be mistaken
-for the rolling issue). A match is linked (`GAAA-1234`) and no second card is
-opened. A completed or canceled match marks the finding `closed`. When nothing
-matches and the finding is past 7 days, one card is opened, titled
-`Monitor Health owner: <owner> — <subject>`, assigned from `owners` when the
-name is listed there. The marker in that card is what the next run matches.
-A failed lookup does not open a card (it could duplicate one) and fails the
-run after the rolling issue is updated. A dry run renders the owner, the age,
-and the priority line, and writes nothing.
+**Dedup.** Before opening a card, the reconciler loads every issue labelled
+`monitor-health-owner` (not `monitor-health`, so it cannot be mistaken for the
+rolling issue), paging past the first 50. Each card's description ends with
+`<!-- monitor-health-owner-key:<hex> -->`, where `<hex>` is the finding key
+encoded the same way as the rolling state marker. The match is that whole
+token, so Linear escaping `_` `[]` `*` cannot hide it and `repo#1` does not
+match `repo#10`. An open match is linked (`GAAA-1234`) and no second card is
+opened. The link is read again every run: when that card is completed or
+canceled at or after the finding's `first_seen` (using `completedAt`,
+`canceledAt`, then `updatedAt` or `createdAt`), the finding is marked `closed`
+and stops holding the rolling issue at High. A closed card from before
+`first_seen` is an earlier incident and does not settle a recurrence. When
+nothing matches this incident and the finding is past 7 days, one card is
+opened, titled `Monitor Health owner: <owner> — <subject>`, assigned from
+`owners` when the name is listed there. Carried-forward findings (a read
+failed, so last run's row is kept) are assigned from `owners` again before
+that card is opened. A failed lookup does not open a card and fails the run
+after the rolling issue is updated. An all-clear run does not look cards up.
+A dry run renders the owner, the age, and the priority line, and writes nothing.
 
 Slack posting is unchanged: #dev-ops already receives the finding set when it
 changes. Those lines include the owner and the age.

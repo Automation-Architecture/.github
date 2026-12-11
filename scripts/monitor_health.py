@@ -44,6 +44,9 @@ LABEL = "monitor-health"
 HEARTBEAT_LABEL = "monitor-health-heartbeat"
 OWNER_LABEL = "monitor-health-owner"
 OWNER_CARD_MARKER = "monitor-health-owner-key:"
+OWNER_MARKER_RE = re.compile(r"monitor-health-owner-key:([0-9a-f]+)")
+CLOSED_CARD_STATES = frozenset({"completed", "canceled", "closed", "duplicate"})
+OWNER_CARD_PAGE_LIMIT = 40
 # Linear priority: 1 urgent, 2 high, 3 medium, 4 low.
 PRIORITY_HIGH = 2
 PRIORITY_MEDIUM = 3
@@ -245,23 +248,47 @@ class LinearTracker:
         return self._issue(self._ok(data, "issueCreate")["issue"])
 
     def find_owner_cards(self):
-        """Open and closed cards that carry an owner-card marker. Used to
-        link a finding instead of opening a second card for the same key."""
+        """Every owner card in the team, open or closed, paged past 50.
+
+        Filtered to the monitor-health-owner label. Each card carries the
+        timestamps that decide whether a closed card belongs to this incident."""
+        query = (
+            "query($team:ID!,$q:String!,$label:String!,$after:String){"
+            "issues(first:50,after:$after,filter:{team:{id:{eq:$team}},"
+            "labels:{name:{eq:$label}},description:{contains:$q}}){"
+            "pageInfo{hasNextPage endCursor}"
+            "nodes{id identifier url description createdAt updatedAt completedAt canceledAt state{type}}}}"
+        )
+        cards = []
+        cursor = None
         try:
-            data = self.call(
-                "query($team:ID!,$q:String!){issues(first:50,filter:{team:{id:{eq:$team}},"
-                "description:{contains:$q}}){nodes{id identifier url description state{type}}}}",
-                {"team": self.team_id, "q": OWNER_CARD_MARKER})
-            nodes = data["issues"]["nodes"]
+            for _ in range(OWNER_CARD_PAGE_LIMIT):
+                data = self.call(query, {"team": self.team_id, "q": OWNER_CARD_MARKER,
+                                         "label": OWNER_LABEL, "after": cursor})
+                conn = data["issues"]
+                for node in conn.get("nodes") or []:
+                    state = node.get("state") or {}
+                    cards.append({
+                        "id": node.get("id"),
+                        "identifier": node.get("identifier"),
+                        "url": node.get("url", ""),
+                        "body": node.get("description") or "",
+                        "state": state.get("type") or "",
+                        "closed_at": node.get("completedAt") or node.get("canceledAt") or "",
+                        "created_at": node.get("createdAt") or "",
+                        "updated_at": node.get("updatedAt") or "",
+                    })
+                page = conn.get("pageInfo") or {}
+                if not page.get("hasNextPage"):
+                    return cards
+                cursor = page.get("endCursor")
+                if not cursor:
+                    raise ReadError("Linear owner-card lookup has another page but no cursor")
+        except ReadError:
+            raise
         except (AlertError, KeyError, TypeError) as exc:
             raise ReadError(f"Linear owner-card lookup: {exc}") from exc
-        cards = []
-        for node in nodes:
-            state = node.get("state") or {}
-            cards.append({"id": node.get("id"), "identifier": node.get("identifier"),
-                          "url": node.get("url", ""), "body": node.get("description") or "",
-                          "state": state.get("type") or ""})
-        return cards
+        raise ReadError("Linear owner-card lookup truncated before the last page")
 
     def update(self, issue, title=None, body=None, priority=None):
         fields = {k: v for k, v in (("title", title), ("description", body)) if v is not None}
@@ -331,8 +358,12 @@ def finding(kind, subject, message, owner="Engineer", url=None, key=None,
         row["owner_id"] = owner_id
     if disposition in ("accepted", "closed"):
         row["disposition"] = disposition
+        # Watch-list marks are operator intent. A "closed" copied from an
+        # earlier run is not locked: the next lookup may reopen it.
+        row["disposition_locked"] = True
     if owner_card:
         row["owner_card"] = owner_card if isinstance(owner_card, dict) else {"identifier": str(owner_card)}
+        row["owner_card_locked"] = True
     return row
 
 
@@ -656,7 +687,33 @@ def format_age(age_hours):
 
 
 def owner_marker(key):
-    return f"{OWNER_CARD_MARKER}{key}"
+    """Hex, so Linear's Markdown escaping of `_` `[]` `*` cannot change it,
+    and a shorter key is not a prefix of a longer one when the token is
+    matched in full."""
+    return f"{OWNER_CARD_MARKER}{key.encode().hex()}"
+
+
+def _card_ref(card):
+    return {k: card.get(k) for k in ("identifier", "url", "id") if card.get(k)}
+
+
+def _closed_when(card):
+    """When a closed card left the open set. completedAt or canceledAt wins;
+    updatedAt then createdAt cover a card whose close timestamp was not sent."""
+    for key in ("closed_at", "updated_at", "created_at"):
+        raw = card.get(key) or ""
+        if not raw:
+            continue
+        try:
+            return parse_ts(raw)
+        except (ValueError, TypeError):
+            continue
+    return None
+
+
+def _same_card(row, card):
+    stored = row.get("owner_card") or {}
+    return any(stored.get(key) and stored.get(key) == card.get(key) for key in ("id", "identifier", "url"))
 
 
 def _settled(finding_row):
@@ -705,22 +762,52 @@ def stamp_first_seen(findings, issue, now):
 
 
 def link_existing_cards(findings, cards):
-    """Point a finding at an existing owner card with the same key. Do not
-    open another. A completed or canceled match counts as closed."""
+    """Point a finding at the owner card for this incident.
+
+    The marker is the hex of the finding key, matched as a whole token.
+    An already-linked card is refreshed from `cards` every run, so a close
+    or cancel is noticed. A closed card whose close time is before this
+    finding's first_seen belongs to an earlier incident and is ignored.
+    """
+    indexed = []
+    for card in cards:
+        text = f"{card.get('body') or ''}\n{card.get('title') or ''}"
+        indexed.append((set(OWNER_MARKER_RE.findall(text)), card))
     for row in findings:
-        if _settled(row) or row.get("owner_card"):
+        # Accepted, or a watch-list accepted/closed, stays as the operator set it.
+        if row.get("disposition") == "accepted" or row.get("disposition_locked"):
             flag_aged(row)
             continue
-        marker = owner_marker(row["key"])
-        matches = [c for c in cards if marker in (c.get("body") or "") or marker in (c.get("title") or "")]
-        if not matches:
+        want = row["key"].encode().hex()
+        matches = [card for hexs, card in indexed if want in hexs]
+        try:
+            seen = parse_ts(row["first_seen"]) if row.get("first_seen") else None
+        except (ValueError, TypeError):
+            seen = None
+        open_cards = [card for card in matches if (card.get("state") or "") not in CLOSED_CARD_STATES]
+        if open_cards:
+            row["owner_card"] = _card_ref(open_cards[0])
+            row.pop("disposition", None)
             flag_aged(row)
             continue
-        open_cards = [c for c in matches if (c.get("state") or "") not in ("completed", "canceled", "closed", "duplicate")]
-        chosen = open_cards[0] if open_cards else matches[0]
-        row["owner_card"] = {k: chosen.get(k) for k in ("identifier", "url", "id") if chosen.get(k)}
-        if not open_cards:
+        current = []
+        for card in matches:
+            if (card.get("state") or "") not in CLOSED_CARD_STATES:
+                continue
+            when = _closed_when(card)
+            if seen is not None and when is not None and when >= seen:
+                current.append(card)
+            elif seen is not None and when is None and _same_card(row, card):
+                current.append(card)
+        if current:
+            row["owner_card"] = _card_ref(current[0])
             row["disposition"] = "closed"
+        elif row.get("owner_card_locked"):
+            pass
+        else:
+            row.pop("owner_card", None)
+            if row.get("disposition") == "closed":
+                row.pop("disposition", None)
         flag_aged(row)
     return findings
 
@@ -910,7 +997,7 @@ def post_with_retry(post, channel, text, attempts=2, sleep=time.sleep):
 
 
 def deliver(findings, *, tracker, post, slack_channel, run_url, now, dry_run, log,
-            incomplete=False, sleep=time.sleep):
+            incomplete=False, sleep=time.sleep, owners=None):
     """Applies the plan to the Linear issue and Slack, each channel
     independently. Raises AlertError when either channel failed, after trying
     both.
@@ -933,16 +1020,21 @@ def deliver(findings, *, tracker, post, slack_channel, run_url, now, dry_run, lo
 
     if incomplete:
         findings = carry_forward(findings, issue)
+    # Carried findings are copied out of the state marker, which does not
+    # store owner_id. Map them again before a 7-day card is opened.
+    apply_owner_ids(findings, {"owners": owners or {}})
     stamp_first_seen(findings, issue, now)
     owner_card_error = None
     lookup_error = None
-    try:
-        cards = tracker.find_owner_cards()
-    except (ReadError, AlertError) as exc:
-        # A failed lookup must not open a second card for a key that already has one.
-        lookup_error = exc
-        log(f"owner-card lookup failed ({exc}); aged findings stay flagged and no owner card is opened")
-        cards = None
+    cards = None
+    if findings:
+        try:
+            cards = tracker.find_owner_cards()
+        except (ReadError, AlertError) as exc:
+            # A failed lookup must not open a second card for a key that already has one.
+            lookup_error = exc
+            log(f"owner-card lookup failed ({exc}); aged findings stay flagged and no owner card is opened")
+            cards = None
     if cards is not None:
         link_existing_cards(findings, cards)
         try:
@@ -1095,7 +1187,7 @@ def main(argv=None, *, read=None, tracker=None, get=http_get, post=None,
 
     failed = False
     kw = dict(tracker=tracker, post=post, slack_channel=slack_channel, run_url=run_url, now=now,
-              dry_run=dry_run, log=out)
+              dry_run=dry_run, log=out, owners=config.get("owners") or {})
     try:
         deliver(findings, incomplete=bool(errors), sleep=sleep, **kw)
     except (AlertError, ReadError) as exc:
@@ -1111,7 +1203,7 @@ def main(argv=None, *, read=None, tracker=None, get=http_get, post=None,
             failed = True
     if want_heartbeat:
         try:
-            heartbeat(config, findings, **kw)
+            heartbeat(config, findings, **{k: v for k, v in kw.items() if k != "owners"})
         except (AlertError, ReadError) as exc:
             out(f"::error::heartbeat delivery failed: {exc}")
             failed = True
