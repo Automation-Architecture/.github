@@ -120,6 +120,14 @@ that runs.
 
 ## Private publishing
 
+Decision (CEO, 2026-12-11, GAAA-7663): live private publishing for living
+project wikis uses the existing private client dashboard
+(`aaa-client-dashboard`), through the opt-in `dashboard-docs/manifest.json`
+and the `aaa-dashboard-bot` sync path described below. GitHub Pages is ruled
+out for private repositories because it requires GitHub Enterprise Cloud.
+`aios-cdp` `docs/` stays excluded from publishing under its no-publish rule.
+Publishing stays opt-in by allowlist only.
+
 Two existing channels, neither started by the build:
 
 **Cloudflare Pages and Cloudflare Access.** The artifact is the input a later
