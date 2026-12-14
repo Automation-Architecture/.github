@@ -2,7 +2,7 @@
 
 Describe the problem and resulting behavior.
 
-Linear: <!-- GAAA-1234 or linked card -->
+Linear: <!-- The card this pull request finishes goes in the PR title (for example '... (GAAA-n)') and on the Linear line. A card it only serves goes as 'Related to GAAA-n' in the body, never 'Part of', and its key stays out of the branch name and title. -->
 
 Owner: <!-- the session that opened this PR: run `aaa-owner` (e.g. claude-code:2af64eae or codex:8a1b2c3d4e5f); a person writes their name. Only the owner merges this PR. -->
 
