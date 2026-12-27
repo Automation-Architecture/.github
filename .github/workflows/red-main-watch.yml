@@ -1,0 +1,50 @@
+name: Red main watch
+
+# Red-main watcher (GAAA-7819), an extension of Monitor Health. Every 10
+# minutes it reads the completed push and scheduled runs on the default branch
+# of every non-archived repo in the org and keeps one Linear card per red repo:
+# opened in the repo's project, updated on a further failure, closed by itself
+# when no workflow on the branch is red. Cards carry the label `red-main`.
+#
+# GitHub drops some cron runs (docs/monitor-health.md), so the 30-minute goal
+# is met on a normal day, not guaranteed. Monitor Health watches this workflow
+# (monitor-health/watchlist.json): a watcher that stops or runs red is reported
+# there, and Monitor Health is cross-watched by the Dashboard Watchdog.
+#
+# Read-only on the org: AAA_ORG_TOKEN is used for GET calls only. The only
+# writes are Linear cards (LINEAR_API_KEY).
+#
+# Docs: docs/red-main-watch.md. Tests: tests/monitor-health/ (monitor-health-tests.yml).
+
+on:
+  schedule:
+    - cron: "7,17,27,37,47,57 * * * *"   # every 10 minutes, off the :00 peak
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Report only: no Linear writes"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: red-main-watch
+  cancel-in-progress: false
+
+jobs:
+  watch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Watch default branches
+        env:
+          GH_TOKEN: ${{ secrets.AAA_ORG_TOKEN }}
+          LINEAR_API_KEY: ${{ secrets.LINEAR_API_KEY }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          DRY_RUN: ${{ inputs.dry_run && 'true' || 'false' }}
+        run: python3 scripts/red_main_watch.py --config monitor-health/watchlist.json

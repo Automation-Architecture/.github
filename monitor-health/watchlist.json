@@ -18,6 +18,11 @@
   },
   "slack_channel": "C09DNFPLSJ1",
   "_slack_channel": "#dev-ops. The AAA Alerts bot (slack/aaa-alerts) must be a member; it joins public channels with channels:join.",
+  "red_main": {
+    "_comment": "Red-main watcher (GAAA-7819, scripts/red_main_watch.py). A card goes to the Linear project named like the repo; project_overrides maps repo -> project name when they differ. exclude_repos are never watched.",
+    "project_overrides": {},
+    "exclude_repos": []
+  },
   "owner": "Brad Wilcox",
   "owners": {
     "Brad Wilcox": "4cb4ffe5-3ad6-49c0-a01f-fabdf83d1ab6"
@@ -30,6 +35,14 @@
       "min_runs_24h": 24,
       "owner": "Brad Wilcox",
       "why": "requests Codex reviews org-wide (every 30 min)"
+    },
+    {
+      "repo": ".github",
+      "workflow": "red-main-watch.yml",
+      "window_hours": 2,
+      "min_runs_24h": 48,
+      "owner": "Brad Wilcox",
+      "why": "files a Linear card for a red default branch in any repo (every 10 min)"
     },
     {
       "repo": ".github",
