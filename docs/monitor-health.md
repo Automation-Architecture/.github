@@ -15,6 +15,7 @@ the 10-minute doc sweep's runs, and a missing Codex review blocked silently.
 | `.github/workflows/monitor-health-canary.yml` | hourly no-op: forced-failure target and a direct measure of schedule delivery |
 | `tests/monitor-health/` | offline suite (`python3 -m unittest discover -s tests/monitor-health -v`), run by `monitor-health-tests.yml` |
 | `docs/monitor-health-forced-failure-test.md` | the forced-failure test runbook (not yet run) |
+| `docs/red-main-watch.md` | the red-main watcher (GAAA-7819): an extension that files one Linear card per repo whose default branch is red, every 10 minutes, and is on this watch list |
 
 ## What it asserts
 

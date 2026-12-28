@@ -7,19 +7,23 @@ on:
   pull_request:
     paths:
       - scripts/monitor_health.py
+      - scripts/red_main_watch.py
       - monitor-health/**
       - tests/monitor-health/**
       - .github/workflows/monitor-health.yml
       - .github/workflows/monitor-health-canary.yml
+      - .github/workflows/red-main-watch.yml
       - .github/workflows/monitor-health-tests.yml
   push:
     branches: [main]
     paths:
       - scripts/monitor_health.py
+      - scripts/red_main_watch.py
       - monitor-health/**
       - tests/monitor-health/**
       - .github/workflows/monitor-health.yml
       - .github/workflows/monitor-health-canary.yml
+      - .github/workflows/red-main-watch.yml
       - .github/workflows/monitor-health-tests.yml
 
 permissions:
