@@ -18,9 +18,12 @@ For every non-archived, enabled repo in the org it reads the last 100 completed
 runs on the default branch, keeps `push` and `schedule` runs, and takes the
 newest run of each workflow (cancelled and skipped runs are ignored). A
 workflow is **red** when that run is `failure`, `timed_out` or `startup_failure`.
-Workflows that are no longer `active` are ignored. A red result is read again
-5 s later and the two reads are merged, because the runs API can serve a list
-days old.
+Workflows that are no longer `active` are ignored (their state is read before
+anything else, so a disabled red workflow costs no second read). The runs API can
+serve a list days old, which hides runs but never invents them, so a repo is read
+again 5 s later and the two reads are merged when it has an active red workflow,
+and also when it has an open card but looks green: one stale read must not close
+a card that the next pass would open again.
 
 Per repo, one Linear card, label `red-main`, created by the `LINEAR_API_KEY` user:
 
@@ -87,8 +90,9 @@ is reported the same way.
 - Long-red scheduled workflows count, so the first run opens a card for each repo that is red today. A read
   of the live org on 28 Dec 2026 found 8 such repos. Some already have a card of their own; the watcher does
   not look for those.
-- One pass reads every repo in turn: the repo list, one runs read per repo, then for each red repo a second
-  runs read, its workflow list and one PR lookup per push commit named. For 121 repos that is over 121 reads
+- One pass reads every repo in turn: the repo list, one runs read per repo, then a workflow list for each
+  repo that looks red, a second runs read for each red repo and each repo with an open card, and one PR lookup
+  per push commit named. For 121 repos that is over 121 reads
   a pass, so over 700 an hour on `AAA_ORG_TOKEN` at the 10-minute cadence. A pass took 205 seconds when run
   from the Mac mini on 28 Dec 2026.
 

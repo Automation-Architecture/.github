@@ -293,6 +293,46 @@ class Reconcile(unittest.TestCase):
         errors = rm.reconcile(CONFIG, read, tr, NOW, "r", False, lambda s: None, sleep=lambda s: None)
         self.assertEqual((errors, tr.created), ([], []))
 
+    def test_stale_green_read_does_not_close_an_open_card(self):
+        card = {"id": "c1", "identifier": "GAAA-1", "url": "", "created": "x",
+                "body": "<!-- red-main-state %s -->" % rm.encode_state({"repo": "app", "runs": [2], "workflows": ["wf1"]})}
+        # A lagging replica first returns an older green run only; the fresh read has the failure.
+        seq = iter([[run(1, 1, "success", 90)], [run(1, 1, "success", 90), run(2, 1, "failure", 5)]])
+        gh = FakeGitHub([repo("app")], {"app": []}, workflows={"app": {1: "active"}})
+        def read(endpoint, paginate=False):
+            if "/actions/runs" in endpoint:
+                return {"workflow_runs": next(seq)}
+            return gh(endpoint, paginate)
+        slept = []
+        tr = FakeTracker(cards=[card], projects={"app": ("T", "P")})
+        errors = rm.reconcile(CONFIG, read, tr, NOW, "r", False, lambda s: None, sleep=slept.append)
+        self.assertEqual(errors, [])
+        self.assertEqual((tr.closed, tr.created, tr.comments), ([], [], []))
+        self.assertEqual(slept, [5.0])
+
+    def test_green_repo_with_a_card_is_read_twice_before_closing(self):
+        card = {"id": "c1", "identifier": "GAAA-1", "url": "", "created": "x",
+                "body": "<!-- red-main-state %s -->" % rm.encode_state({"repo": "app", "runs": [1], "workflows": ["wf1"]})}
+        gh = FakeGitHub([repo("app")], {"app": [run(1, 1, "failure", 90), run(2, 1, "success", 5)]})
+        tr = FakeTracker(cards=[card])
+        go(gh, tr)
+        self.assertEqual(sum("/actions/runs" in c for c in gh.calls), 2)
+        self.assertEqual(tr.closed, ["c1"])
+
+    def test_green_repo_without_a_card_is_read_once(self):
+        gh = FakeGitHub([repo("app")], {"app": [run(2, 1, "success", 5)]})
+        go(gh, FakeTracker())
+        self.assertEqual(sum("/actions/runs" in c for c in gh.calls), 1)
+
+    def test_disabled_red_workflow_costs_no_sleep_or_second_read(self):
+        gh = FakeGitHub([repo("app")], {"app": [run(1, 1, "failure", 5)]}, workflows={"app": {1: "disabled_manually"}})
+        slept = []
+        tr = FakeTracker()
+        rm.reconcile(CONFIG, gh, tr, NOW, "r", False, lambda s: None, sleep=slept.append)
+        self.assertEqual(slept, [])
+        self.assertEqual(sum("/actions/runs" in c for c in gh.calls), 1)
+        self.assertEqual(tr.created, [])
+
     def test_dry_run_writes_nothing(self):
         gh = FakeGitHub([repo("app")], {"app": [run(7, 1, "failure", 10)]})
         tr = FakeTracker(projects={"app": ("T", "P")})
@@ -332,6 +372,15 @@ class PublicLogs(unittest.TestCase):
             return gh(endpoint, paginate)
         logs = []
         errors = rm.reconcile(CONFIG, read, FakeTracker(), NOW, "r", True, logs.append, sleep=lambda s: None)
+        self.assertEqual(len(errors), 1)
+        self.assertNotIn("secret-client", "\n".join(errors + logs))
+
+    def test_linear_error_is_masked_too(self):
+        class Failing(FakeTracker):
+            def create_card(self, *a, **k):
+                raise mh.AlertError("Linear: title 'Red default branch: secret-client' rejected")
+        gh = FakeGitHub([repo("secret-client")], {"secret-client": [run(7, 1, "failure", 10)]})
+        errors, logs = go(gh, Failing(projects={"secret-client": ("T", "P")}))
         self.assertEqual(len(errors), 1)
         self.assertNotIn("secret-client", "\n".join(errors + logs))
 

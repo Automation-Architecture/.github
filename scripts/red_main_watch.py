@@ -195,6 +195,11 @@ def inferred_project(rows):
     return counts[0][0]
 
 
+def mask(text, name, who):
+    """The text with the repo's name, as a whole word, replaced by `who`."""
+    return re.sub(r"(?<![\w.-])" + re.escape(name) + r"(?![\w.-])", who, text)
+
+
 def shown(repo):
     """How a repo is named in this public repository's Actions logs: by name
     when the repo is public, otherwise by a short hash. Cards (in Linear,
@@ -374,16 +379,28 @@ def make_tracker(config, env):
 # Reconcile
 # --------------------------------------------------------------------------
 
-def observe_repo(read, org, repo, sleep=time.sleep, delay=5.0):
+def observe_repo(read, org, repo, sleep=time.sleep, delay=5.0, has_card=False):
     """Red workflows of one repo, with the PRs of the commits to name.
-    A red result is re-read once (the runs API can lag by days) and the union
-    of the two reads is judged."""
+
+    The runs API is served from replicas that can lag by days, and a lagging
+    read can hide runs but never invent them. So a repo is read a second time
+    (5 s later, judging the union of the two reads) when it has an active red
+    workflow, and also when it has an open card and looks green: one stale read
+    must not close a card that the next run would open again. Workflow states
+    are read before the sleep, so a red workflow that is disabled costs no
+    second read."""
     runs = read_runs(read, org, repo)
+    states = None
     reds = evaluate_runs(runs)
     if reds:
+        states = workflow_states(read, org, repo)
+        reds = evaluate_runs(runs, states)
+    if reds or has_card:
         sleep(delay)
         runs = merge_runs(runs, read_runs(read, org, repo))
-        reds = evaluate_runs(runs, workflow_states(read, org, repo))
+        if states is None and evaluate_runs(runs):
+            states = workflow_states(read, org, repo)
+        reds = evaluate_runs(runs, states) if states is not None else evaluate_runs(runs)
     prs = {}
     for w in reds:
         for run in (w["since"], w["latest"]):
@@ -411,19 +428,20 @@ def reconcile(config, read, tracker, now, run_url, dry_run, log, sleep=time.slee
     known = {r["name"] for r in repos}
     log(f"red-main watcher at {mh.iso(now)}: {len(repos)} repos, {sum(map(len, cards.values()))} open card(s)")
 
-    def guarded(what, fn):
+    def guarded(what, fn, name, who):
         try:
             fn()
         except (ReadError, AlertError) as exc:
-            errors.append(f"{what}: {exc}")
-            log(f"::error::{what}: {exc}")
+            msg = mask(str(exc), name, who)
+            errors.append(f"{what}: {msg}")
+            log(f"::error::{what}: {msg}")
 
     for repo in repos:
         name, who = repo["name"], shown(repo)
         try:
-            reds, prs = observe_repo(read, org, repo, sleep=sleep)
+            reds, prs = observe_repo(read, org, repo, sleep=sleep, has_card=bool(cards.get(name)))
         except ReadError as exc:
-            msg = re.sub(r"(?<![\w.-])" + re.escape(name) + r"(?![\w.-])", who, str(exc))
+            msg = mask(str(exc), name, who)
             errors.append(f"{who}: {msg}")
             log(f"::error::{who}: {msg}")
             continue
@@ -455,7 +473,7 @@ def reconcile(config, read, tracker, now, run_url, dry_run, log, sleep=time.slee
                     if not dry_run:
                         tracker.create_card(target[0], target[1], title, body, mh.PRIORITY_HIGH, linear.get("assignee_id"))
                     opened += 1
-                guarded(f"{who}: open card", create)
+                guarded(f"{who}: open card", create, name, who)
             elif state.get("runs") != run_ids(reds):
                 def update(card=card, name=name, repo=repo, reds=reds, prs=prs, state=state, who=who):
                     nonlocal updated
@@ -473,7 +491,7 @@ def reconcile(config, read, tracker, now, run_url, dry_run, log, sleep=time.slee
                                             + "\n".join(f"- {w['workflow']}: {w['latest'].get('html_url')}"
                                                         for w in reds[:MAX_LISTED]))
                     updated += 1
-                guarded(f"{who}: update {card.get('identifier')}", update)
+                guarded(f"{who}: update {card.get('identifier')}", update, name, who)
         elif card is not None:
             def close(card=card, name=name, who=who):
                 nonlocal closed
@@ -482,7 +500,7 @@ def reconcile(config, read, tracker, now, run_url, dry_run, log, sleep=time.slee
                     tracker.comment(card, f"No workflow is red on the default branch of `{name}` now ({mh.iso(now)}). Closing.")
                     tracker.close(card)
                 closed += 1
-            guarded(f"{who}: close {card.get('identifier')}", close)
+            guarded(f"{who}: close {card.get('identifier')}", close, name, who)
         # Extra cards for the same repo (a race between two runs): close the newer ones.
         for extra, _ in existing:
             if extra is not card:
@@ -490,7 +508,7 @@ def reconcile(config, read, tracker, now, run_url, dry_run, log, sleep=time.slee
                     if not dry_run:
                         tracker.comment(extra, f"Duplicate of {card.get('identifier')}. Closing.")
                         tracker.close(extra)
-                guarded(f"{who}: close duplicate {extra.get('identifier')}", dup)
+                guarded(f"{who}: close duplicate {extra.get('identifier')}", dup, name, who)
 
     for name, rows in cards.items():
         if name in known or name in skip:
@@ -501,7 +519,7 @@ def reconcile(config, read, tracker, now, run_url, dry_run, log, sleep=time.slee
                 if not dry_run:
                     tracker.comment(card, f"`{name}` is archived, disabled or gone from the org. Closing.")
                     tracker.close(card)
-            guarded(f"{shown({'name': name})}: close card of a repo that is gone", gone)
+            guarded(f"{shown({'name': name})}: close card of a repo that is gone", gone, name, shown({"name": name}))
 
     log(f"red-main watcher: opened {opened}, updated {updated}, closed {closed}, {len(errors)} error(s)")
     return errors
