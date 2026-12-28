@@ -19,7 +19,7 @@
   "slack_channel": "C09DNFPLSJ1",
   "_slack_channel": "#dev-ops. The AAA Alerts bot (slack/aaa-alerts) must be a member; it joins public channels with channels:join.",
   "red_main": {
-    "_comment": "Red-main watcher (GAAA-7819, scripts/red_main_watch.py). A card goes to the Linear project named like the repo; project_overrides maps repo -> project name when they differ. exclude_repos are never watched.",
+    "_comment": "Red-main watcher (GAAA-7819, scripts/red_main_watch.py). A card goes to the Linear project named like the repo; project_overrides maps repo -> project name when they differ; with neither, the project holding most of the Linear issues that link to the repo is used (see docs/red-main-watch.md). Keep this map empty when it would name private repos: this repository is public. exclude_repos are never watched.",
     "project_overrides": {},
     "exclude_repos": []
   },

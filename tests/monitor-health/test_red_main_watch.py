@@ -57,9 +57,10 @@ class FakeGitHub:
 
 
 class FakeTracker:
-    def __init__(self, cards=None, projects=None):
+    def __init__(self, cards=None, projects=None, linked=None):
         self.cards = list(cards or [])
         self.projects = projects if projects is not None else {}
+        self.linked = linked or {}
         self.created, self.updated, self.comments, self.closed = [], [], [], []
 
     def open_cards(self):
@@ -67,6 +68,9 @@ class FakeTracker:
 
     def find_project(self, name):
         return self.projects.get(name)
+
+    def linked_issue_projects(self, org, repo):
+        return self.linked.get(repo, [])
 
     def create_card(self, team_id, project_id, title, body, priority, assignee_id=None):
         card = {"id": f"id{len(self.created)}", "identifier": f"GAAA-{900 + len(self.created)}", "url": "u",
@@ -86,8 +90,8 @@ class FakeTracker:
         self.closed.append(card["id"])
 
 
-def repo(name, branch="main", archived=False):
-    return {"name": name, "default_branch": branch, "archived": archived}
+def repo(name, branch="main", archived=False, private=True):
+    return {"name": name, "default_branch": branch, "archived": archived, "private": private}
 
 
 def go(gh, tracker, dry=False):
@@ -142,7 +146,7 @@ class Reconcile(unittest.TestCase):
         self.assertIn("app", card["title"])
         for needle in ("actions/runs/7", sha[:7], f"commit/{sha}", "pull/42", "**CI**"):
             self.assertIn(needle, card["body"])
-        self.assertEqual(rm.decode_state(card["body"]), {"repo": "app", "runs": [7]})
+        self.assertEqual(rm.decode_state(card["body"]), {"repo": "app", "runs": [7], "workflows": ["CI"]})
 
     def test_scheduled_red_run_names_the_branch_head(self):
         gh = FakeGitHub([repo("app")], {"app": [run(7, 1, "failure", 10, event="schedule")]})
@@ -161,8 +165,31 @@ class Reconcile(unittest.TestCase):
         tr = FakeTracker()
         go(gh, tr)
         self.assertEqual((tr.created[0]["team"], tr.created[0]["project"]), ("T-ops", "P-ops"))
-        self.assertIn("No Linear project named `app`", tr.created[0]["body"])
+        self.assertIn("No Linear project is named `app`", tr.created[0]["body"])
         self.assertEqual(tr.created[0]["assignee"], "U-eng")
+
+    def test_project_is_inferred_from_issues_that_link_to_the_repo(self):
+        gh = FakeGitHub([repo("app")], {"app": [run(7, 1, "failure", 10)]})
+        rows = [("T-a", "P-a", "alpha")] * 4 + [("T-b", "P-b", "beta")] * 2
+        tr = FakeTracker(linked={"app": rows})
+        go(gh, tr)
+        self.assertEqual((tr.created[0]["team"], tr.created[0]["project"]), ("T-a", "P-a"))
+        self.assertIn("This card is in `alpha`", tr.created[0]["body"])
+
+    def test_weak_or_tied_link_evidence_falls_back(self):
+        for rows in ([("T-a", "P-a", "alpha")] * 3,
+                     [("T-a", "P-a", "alpha")] * 4 + [("T-b", "P-b", "beta")] * 4):
+            gh = FakeGitHub([repo("app")], {"app": [run(7, 1, "failure", 10)]})
+            tr = FakeTracker(linked={"app": rows})
+            go(gh, tr)
+            self.assertEqual(tr.created[0]["project"], "P-ops")
+            self.assertIn("Monitor Health project", tr.created[0]["body"])
+
+    def test_a_same_named_project_wins_over_link_evidence(self):
+        gh = FakeGitHub([repo("app")], {"app": [run(7, 1, "failure", 10)]})
+        tr = FakeTracker(projects={"app": ("T-app", "P-app")}, linked={"app": [("T-a", "P-a", "alpha")] * 9})
+        go(gh, tr)
+        self.assertEqual(tr.created[0]["project"], "P-app")
 
     def test_project_override_is_used(self):
         gh = FakeGitHub([repo("special")], {"special": [run(7, 1, "failure", 10)]})
@@ -178,16 +205,29 @@ class Reconcile(unittest.TestCase):
         self.assertEqual(len(tr.created), 1)
         self.assertEqual(tr.updated, [])
 
-    def test_new_failure_updates_the_same_card_and_comments(self):
+    def test_same_workflow_failing_again_updates_the_card_without_a_comment(self):
         gh = FakeGitHub([repo("app")], {"app": [run(7, 1, "failure", 10)]})
         tr = FakeTracker(projects={"app": ("T", "P")})
         go(gh, tr)
+        tr.cards[0]["body"] = tr.created[0]["body"]
         gh.runs["app"].append(run(8, 1, "failure", 2))
         go(gh, tr)
         self.assertEqual(len(tr.created), 1)
         self.assertEqual(len(tr.updated), 1)
         self.assertIn("actions/runs/8", tr.updated[0][2])
+        self.assertEqual(tr.comments, [])
+
+    def test_a_new_failing_workflow_updates_the_card_and_comments(self):
+        gh = FakeGitHub([repo("app")], {"app": [run(7, 1, "failure", 10)]})
+        tr = FakeTracker(projects={"app": ("T", "P")})
+        go(gh, tr)
+        gh.runs["app"].append(run(8, 2, "failure", 2))
+        go(gh, tr)
+        self.assertEqual(len(tr.created), 1)
+        self.assertEqual(len(tr.updated), 1)
+        self.assertIn("actions/runs/8", tr.updated[0][2])
         self.assertEqual(len(tr.comments), 1)
+        self.assertIn("wf2", tr.comments[0][1])
 
     def test_green_closes_the_card_with_a_comment(self):
         gh = FakeGitHub([repo("app")], {"app": [run(7, 1, "failure", 10)]})
@@ -264,6 +304,110 @@ class Reconcile(unittest.TestCase):
         gh = FakeGitHub([repo("old", archived=True)], {})
         with self.assertRaises(mh.ReadError):
             go(gh, FakeTracker())
+
+
+class PublicLogs(unittest.TestCase):
+    """This repository is public: its Actions logs never name a private repo."""
+
+    def test_private_repo_names_stay_out_of_logs_and_errors(self):
+        gh = FakeGitHub([repo("secret-client"), repo("broken-client"), repo("open-tool", private=False)],
+                        {"secret-client": [run(7, 1, "failure", 10)], "open-tool": [run(8, 1, "failure", 10)]})
+        gh.fail.add("broken-client")
+        tr = FakeTracker(projects={"secret-client": ("T", "P"), "open-tool": ("T", "P")})
+        errors, logs = go(gh, tr)
+        text = "\n".join(logs + errors)
+        self.assertNotIn("secret-client", text)
+        self.assertNotIn("broken-client", text)
+        self.assertIn(rm.shown({"name": "secret-client", "private": True}), text)
+        self.assertIn("open-tool", text)
+        self.assertEqual(len(errors), 1)
+        # The cards, in Linear, keep the real name.
+        self.assertTrue(any("secret-client" in c["body"] for c in tr.created))
+
+    def test_workflow_list_error_is_masked_too(self):
+        gh = FakeGitHub([repo("secret-client")], {"secret-client": [run(7, 1, "failure", 10)]})
+        def read(endpoint, paginate=False):
+            if "/actions/workflows" in endpoint:
+                return {"total_count": 200, "workflows": []}
+            return gh(endpoint, paginate)
+        logs = []
+        errors = rm.reconcile(CONFIG, read, FakeTracker(), NOW, "r", True, logs.append, sleep=lambda s: None)
+        self.assertEqual(len(errors), 1)
+        self.assertNotIn("secret-client", "\n".join(errors + logs))
+
+    def test_unknown_visibility_counts_as_private(self):
+        self.assertTrue(rm.shown({"name": "x"}).startswith("private-"))
+
+
+class LinkedIssueProjects(unittest.TestCase):
+    def test_only_exact_repo_links_count(self):
+        nodes = [{"description": "see https://github.com/acme/app/pull/3", "project": {"id": "P1", "name": "one", "teams": {"nodes": [{"id": "T1"}]}}},
+                 {"description": "see acme/app-template#4", "project": {"id": "P2", "name": "two", "teams": {"nodes": [{"id": "T2"}]}}},
+                 {"description": "acme/app", "project": None}]
+        tracker = rm.RedMainTracker(lambda q, v=None: {"issues": {"nodes": nodes}}, "T")
+        self.assertEqual(tracker.linked_issue_projects("acme", "app"), [("T1", "P1", "one")])
+
+
+class DoneState(unittest.TestCase):
+    # Every Linear team had these two completed states on 28 Dec 2026, in this order.
+    STATES = [{"id": "s-verified", "name": "Verified live", "type": "completed", "position": 0},
+              {"id": "s-done", "name": "Done", "type": "completed", "position": 1000},
+              {"id": "s-build", "name": "Building", "type": "started", "position": 1}]
+
+    def test_closes_into_done_not_verified_live(self):
+        self.assertEqual(rm.done_state(self.STATES), "s-done")
+
+    def test_falls_back_to_the_first_completed_state(self):
+        self.assertEqual(rm.done_state(self.STATES[:1] + self.STATES[2:]), "s-verified")
+
+    def test_no_completed_state_is_an_error(self):
+        with self.assertRaises(mh.AlertError):
+            rm.done_state(self.STATES[2:])
+
+    def test_tracker_close_sends_the_done_state(self):
+        sent = []
+        def call(query, variables=None):
+            sent.append(variables)
+            if query.startswith("query"):
+                return {"issue": {"team": {"states": {"nodes": self.STATES}}}}
+            return {"issueUpdate": {"success": True}}
+        rm.RedMainTracker(call, "T").close({"id": "c1"})
+        self.assertEqual(sent[-1], {"id": "c1", "i": {"stateId": "s-done"}})
+
+
+class WatcherIsWatched(unittest.TestCase):
+    """Done-when 4: Monitor Health reports a watcher that stops or runs red."""
+
+    def entry(self):
+        wl = json.loads((ROOT / "monitor-health" / "watchlist.json").read_text())
+        return next(w for w in wl["workflows"] if w["workflow"] == "red-main-watch.yml")
+
+    def obs(self, runs, count=100):
+        return {"missing": False, "state": "active", "since": "2026-12-01T00:00:00Z", "runs": runs, "count_24h": count}
+
+    def sched(self, id_, hours_ago, conclusion="success"):
+        return {"id": id_, "status": "completed", "conclusion": conclusion, "html_url": f"u{id_}",
+                "created_at": mh.iso(NOW - dt.timedelta(hours=hours_ago))}
+
+    def kinds(self, obs):
+        return sorted(f["kind"] for f in mh.evaluate_workflow(self.entry(), obs, NOW))
+
+    def test_running_watcher_is_quiet(self):
+        self.assertEqual(self.kinds(self.obs([self.sched(1, 0.2)])), [])
+
+    def test_stopped_watcher_is_reported(self):
+        self.assertIn("scheduled_run_late", self.kinds(self.obs([self.sched(1, 3)])))
+
+    def test_red_watcher_is_reported(self):
+        self.assertIn("last_run_failed", self.kinds(self.obs([self.sched(1, 0.2, "failure")])))
+
+    def test_under_running_watcher_is_reported(self):
+        self.assertIn("under_running", self.kinds(self.obs([self.sched(1, 0.2)], count=20)))
+
+    def test_disabled_watcher_is_reported(self):
+        obs = self.obs([self.sched(1, 0.2)])
+        obs["state"] = "disabled_manually"
+        self.assertEqual(self.kinds(obs), ["workflow_not_active"])
 
 
 class Main(unittest.TestCase):

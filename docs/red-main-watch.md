@@ -28,20 +28,39 @@ Per repo, one Linear card, label `red-main`, created by the `LINEAR_API_KEY` use
    run, and the run that started the streak with its commit and the PR(s) that
    contain it (`no PR: a direct push` for a push with none; a scheduled run names the branch head). It carries
    run, commit and PR links only: no titles, logs or messages.
-2. **Red again with a different set of failing runs:** the same card is updated and gets a comment. No second card.
-3. **Nothing red:** the card gets a comment and moves to the team's first Done state.
+2. **Red again:** the same card is updated, never a second card. When a new run of the same workflows failed,
+   only the description is refreshed (an hourly job that stays red does not comment every hour). When the set of
+   failing workflows changed, the card also gets a comment listing them.
+3. **Nothing red:** the card gets a comment and moves to the team's state named Done (every team also has a
+   "Verified live" completed state, ordered before Done, which the watcher does not use).
 4. A card whose repo is archived, disabled or gone from the org is closed too.
 
-The state (repo and failing run ids) is a hex marker at the end of the card
+The state (repo, failing run ids and failing workflow names) is a hex marker at the end of the card
 description, like Monitor Health's. Only open cards created by the key's user are read.
 
 ## Which project
 
-The Linear project named like the repo. `red_main.project_overrides` maps a repo
-to a differently named project. The card goes to that project's first team. If no
-project has that name, the card goes to the Monitor Health project (aaa-devops)
-and says so in its first lines; move it, or add an override.
-`red_main.exclude_repos` lists repos never watched.
+In this order, looked up only when a card is opened:
+
+1. `red_main.project_overrides` maps a repo to a differently named project.
+2. The Linear project named like the repo (the rule for code cards). On 28 Dec 2026, 52 of the org's 121
+   non-archived repos had one.
+3. Otherwise, the project that holds most of the newest 50 Linear issues whose description links to the repo
+   (`Automation-Architecture/<repo>`, not a longer name that starts the same way), when at least 4 of them are
+   there and no other project has as many. The card says which project it chose and why.
+4. Otherwise the Monitor Health project (aaa-devops). The card says so in its first lines; move it, or add an
+   override.
+
+The card goes to the chosen project's first team. `red_main.exclude_repos` lists repos never watched.
+This repository is public, so keep `project_overrides` free of private repo names; rule 3 exists so that the
+map can stay empty.
+
+## Public logs
+
+This repository is public, and so are its Actions logs. The watcher names a public repo in its logs, errors
+and run summary, and a private one only as `private-` and a 10-character hash of its name. The Linear cards are
+private and carry the full name. To find which repo a hash is, run
+`printf %s <repo> | shasum -a 256 | cut -c1-10` for the candidate.
 
 ## Failure behaviour
 
@@ -65,7 +84,13 @@ is reported the same way.
   appears within 30 minutes on a normal day, not on every day.
 - It reads Actions run metadata only. The cards are in Linear, not in a GitHub issue.
 - Within the 100 runs read, "started by" may be a lower bound; the card then says "at least".
-- Long-red scheduled workflows count, so the first run opens a card for each repo that is red today.
+- Long-red scheduled workflows count, so the first run opens a card for each repo that is red today. A read
+  of the live org on 28 Dec 2026 found 8 such repos. Some already have a card of their own; the watcher does
+  not look for those.
+- One pass reads every repo in turn: the repo list, one runs read per repo, then for each red repo a second
+  runs read, its workflow list and one PR lookup per push commit named. For 121 repos that is over 121 reads
+  a pass, so over 700 an hour on `AAA_ORG_TOKEN` at the 10-minute cadence. A pass took 205 seconds when run
+  from the Mac mini on 28 Dec 2026.
 
 ## Operating it
 

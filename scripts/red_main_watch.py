@@ -9,8 +9,9 @@ non-archived repo in the org and keeps ONE Linear card per red repo:
   * a repo goes red     -> one card, in that repo's Linear project, naming each
                            failing workflow's newest run and the commit and PR
                            of the run that started the failure
-  * it fails again      -> the same card is updated (and gets a comment); no
-                           second card is opened
+  * it fails again      -> the same card is updated (a comment too when the set
+                           of failing workflows changed); no second card is
+                           opened
   * every workflow green -> the card gets a comment and moves to Done
 
 A workflow is red when its newest completed run on the default branch (push or
@@ -32,7 +33,9 @@ red, is reported there.
 Docs: docs/red-main-watch.md. Tests: tests/monitor-health/test_red_main_watch.py.
 """
 import argparse
+import collections
 import datetime as dt
+import hashlib
 import importlib.util
 import json
 import os
@@ -59,6 +62,7 @@ EVENTS = frozenset({"push", "schedule"})
 RUNS_PER_REPO = 100
 CARD_PAGE_LIMIT = 40
 MAX_LISTED = 10
+INFER_MIN = 4
 
 
 # --------------------------------------------------------------------------
@@ -80,7 +84,8 @@ def list_repos(read, org):
                 raise ReadError("repo list item is malformed")
             if item.get("archived") or item.get("disabled"):
                 continue
-            repos.append({"name": item["name"], "branch": item.get("default_branch") or "main"})
+            repos.append({"name": item["name"], "branch": item.get("default_branch") or "main",
+                          "private": item.get("private") is not False})
     if not repos:
         raise ReadError("repo list has no active repo")
     return repos
@@ -177,6 +182,28 @@ def run_ids(reds):
     return sorted(w["latest"]["id"] for w in reds)
 
 
+def workflow_names(reds):
+    return sorted(w["workflow"] for w in reds)
+
+
+def inferred_project(rows):
+    """The project holding most of the issues that link to a repo, when at
+    least INFER_MIN of them are there and no other project ties it."""
+    counts = collections.Counter(rows).most_common(2)
+    if not counts or counts[0][1] < INFER_MIN or (len(counts) > 1 and counts[1][1] == counts[0][1]):
+        return None
+    return counts[0][0]
+
+
+def shown(repo):
+    """How a repo is named in this public repository's Actions logs: by name
+    when the repo is public, otherwise by a short hash. Cards (in Linear,
+    private) always carry the real name."""
+    if not repo.get("private", True):
+        return repo["name"]
+    return "private-" + hashlib.sha256(repo["name"].encode()).hexdigest()[:10]
+
+
 def card_title(repo, reds):
     n = len(reds)
     return f"Red default branch: {repo} ({n} failing workflow{'s' if n != 1 else ''})"
@@ -215,7 +242,7 @@ def render_card(org, repo, branch, reds, prs_by_sha, now, run_url, note=""):
         lines.append(f"- and {len(reds) - MAX_LISTED} more failing workflows")
     lines += ["", "The card updates when another run fails and closes by itself when no workflow on the branch is red. "
               f"Last checked {mh.iso(now)} by the red-main watcher ({run_url}). Docs: `docs/red-main-watch.md` in `{org}/.github`.",
-              "", f"<!-- red-main-state {encode_state({'repo': repo, 'runs': run_ids(reds)})} -->"]
+              "", f"<!-- red-main-state {encode_state({'repo': repo, 'runs': run_ids(reds), 'workflows': workflow_names(reds)})} -->"]
     return "\n".join(lines)
 
 
@@ -261,6 +288,24 @@ class RedMainTracker(mh.LinearTracker):
             raise ReadError(f"Linear project lookup: {exc}") from exc
         return None
 
+    def linked_issue_projects(self, org, repo):
+        """(team_id, project_id, project name) of the Linear project of each
+        issue whose description links to the repo, newest 50 first."""
+        try:
+            data = self.call("query($q:String!){issues(first:50,filter:{description:{contains:$q}}){nodes{"
+                             "description project{id name teams{nodes{id}}}}}}", {"q": f"{org}/{repo}"})
+            nodes = data["issues"]["nodes"]
+        except (AlertError, KeyError, TypeError) as exc:
+            raise ReadError(f"Linear linked-issue lookup: {exc}") from exc
+        out = []
+        pattern = re.compile(re.escape(f"{org}/{repo}") + r"(?![\w.-])")
+        for node in nodes:
+            project = node.get("project") or {}
+            teams = (project.get("teams") or {}).get("nodes") or []
+            if project.get("id") and teams and pattern.search(node.get("description") or ""):
+                out.append((teams[0]["id"], project["id"], project.get("name") or ""))
+        return out
+
     def _team_label_id(self, team_id):
         data = self.call("query($team:String!,$name:String!){team(id:$team){labels(filter:{name:{eq:$name}}){nodes{id}}}}",
                          {"team": team_id, "name": LABEL})
@@ -283,13 +328,21 @@ class RedMainTracker(mh.LinearTracker):
         return self._issue(self._ok(data, "issueCreate")["issue"])
 
     def close(self, issue):
-        data = self.call("query($id:String!){issue(id:$id){team{states{nodes{id type position}}}}}", {"id": issue["id"]})
-        done = sorted((s for s in data["issue"]["team"]["states"]["nodes"] if s["type"] == "completed"),
-                      key=lambda s: s.get("position", 0))
-        if not done:
-            raise AlertError("Linear team has no completed state")
+        data = self.call("query($id:String!){issue(id:$id){team{states{nodes{id name type position}}}}}", {"id": issue["id"]})
+        state_id = done_state(data["issue"]["team"]["states"]["nodes"])
         self._ok(self.call("mutation($id:String!,$i:IssueUpdateInput!){issueUpdate(id:$id,input:$i){success}}",
-                           {"id": issue["id"], "i": {"stateId": done[0]["id"]}}), "issueUpdate")
+                           {"id": issue["id"], "i": {"stateId": state_id}}), "issueUpdate")
+
+
+def done_state(states):
+    """The state a card closes into: the completed state named Done. Every
+    team on 28 Dec 2026 had two completed states, and "Verified live" sorts
+    before "Done", so the lowest position alone would pick the wrong one."""
+    done = sorted((s for s in states if s.get("type") == "completed"), key=lambda s: s.get("position", 0))
+    if not done:
+        raise AlertError("Linear team has no completed state")
+    named = [s for s in done if (s.get("name") or "").strip().lower() == "done"]
+    return (named or done)[0]["id"]
 
 
 class MissingRedMainTracker(mh.MissingTracker):
@@ -298,7 +351,12 @@ class MissingRedMainTracker(mh.MissingTracker):
     def open_cards(self):
         raise ReadError(self.why)
 
-    find_project = open_cards
+    def find_project(self, name):
+        raise ReadError(self.why)
+
+    def linked_issue_projects(self, org, repo):
+        raise ReadError(self.why)
+
     create_card = mh.MissingTracker.create
 
 
@@ -340,6 +398,7 @@ def reconcile(config, read, tracker, now, run_url, dry_run, log, sleep=time.slee
     rm = config.get("red_main") or {}
     skip = set(rm.get("exclude_repos") or [])
     overrides = rm.get("project_overrides") or {}
+    # Projects are inferred only for repos that need a card, once per run.
     linear = config.get("linear") or {}
     errors, opened, updated, closed = [], 0, 0, 0
 
@@ -360,54 +419,70 @@ def reconcile(config, read, tracker, now, run_url, dry_run, log, sleep=time.slee
             log(f"::error::{what}: {exc}")
 
     for repo in repos:
-        name = repo["name"]
+        name, who = repo["name"], shown(repo)
         try:
             reds, prs = observe_repo(read, org, repo, sleep=sleep)
         except ReadError as exc:
-            errors.append(f"{name}: {exc}")
-            log(f"::error::{name}: {exc}")
+            msg = re.sub(r"(?<![\w.-])" + re.escape(name) + r"(?![\w.-])", who, str(exc))
+            errors.append(f"{who}: {msg}")
+            log(f"::error::{who}: {msg}")
             continue
         existing = cards.get(name, [])
         card = min((c for c, _ in existing), key=lambda c: c["created"]) if existing else None
         state = next((s for c, s in existing if c is card), None)
         if reds:
-            log(f"{name}: red ({', '.join(w['workflow'] for w in reds)})")
+            log(f"{who}: red ({len(reds)} workflow(s))")
             if card is None:
-                def create(name=name, repo=repo, reds=reds, prs=prs):
+                def create(name=name, repo=repo, reds=reds, prs=prs, who=who):
                     nonlocal opened
-                    target = tracker.find_project(overrides.get(name, name))
+                    wanted = overrides.get(name, name)
+                    target = tracker.find_project(wanted)
                     note = ""
                     if target is None:
+                        linked = inferred_project(tracker.linked_issue_projects(org, name))
+                        if linked:
+                            target = linked[:2]
+                            note = (f"No Linear project is named `{wanted}`. This card is in `{linked[2]}`, which holds "
+                                    "most of the Linear issues that link to the repo. Move it if that is wrong.")
+                    if target is None:
                         target = (linear.get("team_id"), linear.get("project_id"))
-                        note = (f"No Linear project named `{overrides.get(name, name)}` was found, so this card is in the "
-                                "Monitor Health project. Move it, or name the project in `red_main.project_overrides`.")
+                        note = (f"No Linear project is named `{wanted}`, and no project holds most of the issues that "
+                                "link to the repo, so this card is in the Monitor Health project. Move it, or name the "
+                                "project in `red_main.project_overrides`.")
                     title = card_title(name, reds)
                     body = render_card(org, name, repo["branch"], reds, prs, now, run_url, note)
-                    log(f"{name}: opening card {title!r}")
+                    log(f"{who}: opening card")
                     if not dry_run:
                         tracker.create_card(target[0], target[1], title, body, mh.PRIORITY_HIGH, linear.get("assignee_id"))
                     opened += 1
-                guarded(f"{name}: open card", create)
+                guarded(f"{who}: open card", create)
             elif state.get("runs") != run_ids(reds):
-                def update(card=card, name=name, repo=repo, reds=reds, prs=prs):
+                def update(card=card, name=name, repo=repo, reds=reds, prs=prs, state=state, who=who):
                     nonlocal updated
                     body = render_card(org, name, repo["branch"], reds, prs, now, run_url)
-                    log(f"{name}: updating {card.get('identifier')}")
+                    # A comment only when the set of failing workflows changes: a
+                    # workflow that stays red (an hourly job red for weeks) refreshes
+                    # the description without a comment on every run.
+                    changed = state.get("workflows") != workflow_names(reds)
+                    log(f"{who}: updating {card.get('identifier')}{' (failing set changed)' if changed else ''}")
                     if not dry_run:
                         tracker.update(card, title=card_title(name, reds), body=body)
-                        tracker.comment(card, "Another run failed on the default branch. The card above is updated:\n\n"
-                                        + "\n".join(f"- {w['workflow']}: {w['latest'].get('html_url')}" for w in reds[:MAX_LISTED]))
+                        if changed:
+                            tracker.comment(card, "The set of failing workflows on the default branch changed. "
+                                            "The card above is updated:\n\n"
+                                            + "\n".join(f"- {w['workflow']}: {w['latest'].get('html_url')}"
+                                                        for w in reds[:MAX_LISTED]))
                     updated += 1
-                guarded(f"{name}: update {card.get('identifier')}", update)
+                guarded(f"{who}: update {card.get('identifier')}", update)
         elif card is not None:
-            def close(card=card, name=name):
+            def close(card=card, name=name, who=who):
                 nonlocal closed
-                log(f"{name}: green, closing {card.get('identifier')}")
+                log(f"{who}: green, closing {card.get('identifier')}")
                 if not dry_run:
                     tracker.comment(card, f"No workflow is red on the default branch of `{name}` now ({mh.iso(now)}). Closing.")
                     tracker.close(card)
                 closed += 1
-            guarded(f"{name}: close {card.get('identifier')}", close)
+            guarded(f"{who}: close {card.get('identifier')}", close)
         # Extra cards for the same repo (a race between two runs): close the newer ones.
         for extra, _ in existing:
             if extra is not card:
@@ -415,18 +490,18 @@ def reconcile(config, read, tracker, now, run_url, dry_run, log, sleep=time.slee
                     if not dry_run:
                         tracker.comment(extra, f"Duplicate of {card.get('identifier')}. Closing.")
                         tracker.close(extra)
-                guarded(f"{name}: close duplicate {extra.get('identifier')}", dup)
+                guarded(f"{who}: close duplicate {extra.get('identifier')}", dup)
 
     for name, rows in cards.items():
         if name in known or name in skip:
             continue
         for card, _ in rows:
             def gone(card=card, name=name):
-                log(f"{name}: not an active repo any more, closing {card.get('identifier')}")
+                log(f"{shown({'name': name})}: not an active repo any more, closing {card.get('identifier')}")
                 if not dry_run:
                     tracker.comment(card, f"`{name}` is archived, disabled or gone from the org. Closing.")
                     tracker.close(card)
-            guarded(f"{name}: close card of a repo that is gone", gone)
+            guarded(f"{shown({'name': name})}: close card of a repo that is gone", gone)
 
     log(f"red-main watcher: opened {opened}, updated {updated}, closed {closed}, {len(errors)} error(s)")
     return errors
